@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from flowpilot import CredentialError, ResolvedCredential, SecretValue
@@ -79,7 +79,16 @@ class SqlAlchemyExecutionStore:
         async with self._session_factory() as session:
             await set_tenant_rls_context(session, run.organization_id)
             payload = run.model_dump(mode="json")
-            row = await session.get(WorkflowRunModel, run.id)
+            row = (
+                await session.execute(
+                    select(WorkflowRunModel)
+                    .where(
+                        WorkflowRunModel.id == run.id,
+                        WorkflowRunModel.organization_id == run.organization_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
             if row is None:
                 row = WorkflowRunModel(
                     id=run.id,
@@ -98,6 +107,11 @@ class SqlAlchemyExecutionStore:
                 )
                 session.add(row)
             else:
+                terminal_statuses = {"SUCCEEDED", "FAILED", "CANCELED", "TIMED_OUT"}
+                if row.status in terminal_statuses:
+                    # A stale worker must never overwrite a terminal result written elsewhere.
+                    await session.rollback()
+                    return
                 row.status = run.status.value
                 row.temporal_workflow_id = run.temporal_workflow_id
                 row.temporal_run_id = run.temporal_run_id
@@ -176,6 +190,37 @@ class SqlAlchemyExecutionStore:
 
             await session.commit()
 
+    async def update_temporal_metadata(
+        self,
+        run_id: UUID,
+        *,
+        organization_id: UUID,
+        temporal_workflow_id: str,
+        temporal_run_id: str,
+    ) -> None:
+        """Update Temporal identifiers without overwriting concurrently advanced run state."""
+        async with self._session_factory() as session:
+            await set_tenant_rls_context(session, organization_id)
+            row = (
+                await session.execute(
+                    select(WorkflowRunModel)
+                    .where(
+                        WorkflowRunModel.id == run_id,
+                        WorkflowRunModel.organization_id == organization_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return
+            state = dict(row.run_state_json)
+            state["temporal_workflow_id"] = temporal_workflow_id
+            state["temporal_run_id"] = temporal_run_id
+            row.temporal_workflow_id = temporal_workflow_id
+            row.temporal_run_id = temporal_run_id
+            row.run_state_json = state
+            await session.commit()
+
     async def get_run(self, run_id: UUID, organization_id: UUID) -> WorkflowRun | None:
         async with self._session_factory() as session:
             await set_tenant_rls_context(session, organization_id)
@@ -216,24 +261,45 @@ class SqlAlchemyEventSink:
         self._session_factory = session_factory
         self._event_bus = event_bus
 
-    async def emit(self, event: ExecutionEvent) -> None:
+    async def emit(self, event: ExecutionEvent) -> ExecutionEvent:
         async with self._session_factory() as session:
             await set_tenant_rls_context(session, event.organization_id)
+            run_row = (
+                await session.execute(
+                    select(WorkflowRunModel)
+                    .where(
+                        WorkflowRunModel.id == event.run_id,
+                        WorkflowRunModel.organization_id == event.organization_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            sequence = event.sequence
+            if run_row is not None:
+                previous = await session.scalar(
+                    select(func.max(ExecutionEventModel.sequence)).where(
+                        ExecutionEventModel.run_id == event.run_id,
+                        ExecutionEventModel.organization_id == event.organization_id,
+                    )
+                )
+                sequence = max(sequence, (previous or 0) + 1)
+            persisted_event = event.model_copy(update={"sequence": sequence})
             session.add(
                 ExecutionEventModel(
-                    id=event.id,
-                    organization_id=event.organization_id,
-                    run_id=event.run_id,
-                    sequence=event.sequence,
-                    event_type=event.event_type.value,
-                    node_id=event.node_id,
-                    payload=event.payload,
-                    timestamp=event.timestamp,
+                    id=persisted_event.id,
+                    organization_id=persisted_event.organization_id,
+                    run_id=persisted_event.run_id,
+                    sequence=persisted_event.sequence,
+                    event_type=persisted_event.event_type.value,
+                    node_id=persisted_event.node_id,
+                    payload=persisted_event.payload,
+                    timestamp=persisted_event.timestamp,
                 )
             )
             await session.commit()
         if self._event_bus is not None:
-            await self._event_bus.publish(event)
+            await self._event_bus.publish(persisted_event)
+        return persisted_event
 
     async def list_events(
         self,

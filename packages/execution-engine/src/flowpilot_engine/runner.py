@@ -7,7 +7,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import ValidationError
@@ -174,8 +174,40 @@ class WorkflowExecutionEngine:
         trigger_input: dict[str, Any] | None = None,
         trigger_type: str = "manual",
         idempotency_key: str | None = None,
+        run_id: UUID | None = None,
     ) -> WorkflowRun:
         """Start a new run pinned to an immutable WorkflowVersion."""
+        org_id = organization_id or version.organization_id
+        if idempotency_key:
+            existing = await self._store.find_run_by_idempotency_key(
+                organization_id=org_id,
+                workflow_id=version.workflow_id,
+                idempotency_key=idempotency_key,
+            )
+            if existing is not None:
+                return existing
+
+        run = await self.prepare_run(
+            version,
+            organization_id=org_id,
+            trigger_input=trigger_input,
+            trigger_type=trigger_type,
+            idempotency_key=idempotency_key,
+            run_id=run_id,
+        )
+        return await self._drive_run(run, version)
+
+    async def prepare_run(
+        self,
+        version: WorkflowVersion,
+        *,
+        organization_id: UUID | None = None,
+        trigger_input: dict[str, Any] | None = None,
+        trigger_type: str = "manual",
+        idempotency_key: str | None = None,
+        run_id: UUID | None = None,
+    ) -> WorkflowRun:
+        """Persist a queued run without executing it, for an external durable orchestrator."""
         org_id = organization_id or version.organization_id
         if org_id != version.organization_id:
             raise WorkflowExecutionError(
@@ -204,6 +236,7 @@ class WorkflowExecutionEngine:
         await self._store.save_version(version)
 
         run_id_holder = WorkflowRun(
+            id=run_id or uuid4(),
             organization_id=org_id,
             workflow_id=version.workflow_id,
             workflow_version_id=version.id,
@@ -249,7 +282,69 @@ class WorkflowExecutionEngine:
             payload={"workflow_version_id": str(version.id), "trigger_type": trigger_type},
         )
 
-        return await self._drive_run(run_id_holder, version)
+        return run_id_holder
+
+    async def resume_run(self, run_id: UUID, *, organization_id: UUID) -> WorkflowRun:
+        """Resume a persisted queued run, returning paused or terminal runs unchanged."""
+        run = await self._store.get_run(run_id, organization_id)
+        if run is None:
+            raise WorkflowExecutionError(f"Workflow run '{run_id}' not found.")
+        if run.status.is_terminal or run.status == RunStatus.WAITING_APPROVAL:
+            return run
+
+        version = await self._store.get_version(run.workflow_version_id, organization_id)
+        if version is None:
+            raise WorkflowExecutionError(
+                f"Pinned workflow version '{run.workflow_version_id}' not found."
+            )
+
+        # A process that dies during a side effect must not silently execute that node again.
+        interrupted = [
+            node for node in run.node_executions.values() if node.status == NodeStatus.RUNNING
+        ]
+        if interrupted:
+            return await self.fail_run(
+                run_id,
+                organization_id=organization_id,
+                error=ErrorDetail(
+                    code="WORKER_INTERRUPTED",
+                    message=(
+                        "A worker stopped during node execution. Review side effects before "
+                        "retrying this workflow run."
+                    ),
+                    node_id=interrupted[0].node_id,
+                ),
+            )
+        return await self._drive_run(run, version)
+
+    async def fail_run(
+        self,
+        run_id: UUID,
+        *,
+        organization_id: UUID,
+        error: ErrorDetail,
+    ) -> WorkflowRun:
+        """Persist an orchestration failure without replacing an already terminal result."""
+        run = await self._store.get_run(run_id, organization_id)
+        if run is None:
+            raise WorkflowExecutionError(f"Workflow run '{run_id}' not found.")
+        if run.status.is_terminal:
+            return run
+        run.status = transition_run_status(run.status, RunStatus.FAILED)
+        run.finished_at = utc_now()
+        run.error = error
+        for node in run.node_executions.values():
+            if node.status in {NodeStatus.RUNNING, NodeStatus.RETRYING}:
+                node.status = transition_node_status(node.status, NodeStatus.FAILED)
+                node.finished_at = utc_now()
+                node.error = error.model_copy(update={"node_id": node.node_id})
+        await self._store.save_run(run)
+        await self._emit(
+            run,
+            EventType.RUN_FAILED,
+            payload={"error": error.model_dump(mode="json")},
+        )
+        return run
 
     async def replay_from_node(
         self,
@@ -428,12 +523,6 @@ class WorkflowExecutionEngine:
         approval.decided_at = utc_now()
         approval.comment = comment
 
-        # Re-queue the paused node to READY so it resumes with the decision attached
-        node_exec = run.node_executions[approval.node_id]
-        node_exec.status = transition_node_status(node_exec.status, NodeStatus.READY)
-
-        run.status = transition_run_status(run.status, RunStatus.RUNNING)
-        await self._store.save_run(run)
         await self._emit(
             run,
             EventType.APPROVAL_DECIDED,
@@ -444,6 +533,20 @@ class WorkflowExecutionEngine:
                 "decided_by": decided_by,
             },
         )
+
+        # A ready batch can contain multiple approval gates. Keep the run paused until all
+        # decisions arrive so the remaining RUNNING nodes are not mistaken for a deadlock.
+        if any(item.decision == ApprovalDecision.PENDING for item in run.approvals.values()):
+            await self._store.save_run(run)
+            return run
+
+        for decided_approval in run.approvals.values():
+            node_exec = run.node_executions[decided_approval.node_id]
+            if node_exec.status == NodeStatus.RUNNING:
+                node_exec.status = transition_node_status(node_exec.status, NodeStatus.READY)
+
+        run.status = transition_run_status(run.status, RunStatus.RUNNING)
+        await self._store.save_run(run)
         await self._emit(run, EventType.RUN_RESUMED, node_id=approval.node_id)
 
         version = await self._store.get_version(run.workflow_version_id, organization_id)
@@ -517,6 +620,10 @@ class WorkflowExecutionEngine:
                 return await self.cancel_run(
                     run.id, organization_id=run.organization_id, reason="Run canceled"
                 )
+
+            persisted_run = await self._store.get_run(run.id, run.organization_id)
+            if persisted_run is not None and persisted_run.status == RunStatus.CANCELED:
+                return persisted_run
 
             if time.monotonic() > deadline:
                 run.status = transition_run_status(run.status, RunStatus.TIMED_OUT)
@@ -669,6 +776,7 @@ class WorkflowExecutionEngine:
         trigger_payload: dict[str, Any],
         inline_limit: int,
         loop_vars: dict[str, Any] | None,
+        persist_run_state: bool = True,
     ) -> ApprovalRequiredError | None:
         nexec = run.node_executions[node.id]
         node_cls = self._registry.require(node.type)
@@ -803,6 +911,7 @@ class WorkflowExecutionEngine:
                 node_outputs=node_outputs,
                 trigger_payload=trigger_payload,
                 inline_limit=inline_limit,
+                persist_run_state=persist_run_state,
             )
 
         # Standard node execution with timeout & side-effect-safe retry loop
@@ -819,6 +928,8 @@ class WorkflowExecutionEngine:
                 node_id=node.id,
                 payload={"attempt": nexec.attempt, "node_type": node.type},
             )
+            if persist_run_state:
+                await self._store.save_run(run)
 
             http_client = ControlledHttpClient(
                 allowed_domains=node.policy.allowed_domains,
@@ -956,6 +1067,7 @@ class WorkflowExecutionEngine:
         node_outputs: dict[str, dict[str, Any]],
         trigger_payload: dict[str, Any],
         inline_limit: int,
+        persist_run_state: bool,
     ) -> ApprovalRequiredError | None:
         assert node.loop is not None
         loop_spec = node.loop
@@ -963,6 +1075,8 @@ class WorkflowExecutionEngine:
         nexec.started_at = utc_now()
         nexec.status = transition_node_status(nexec.status, NodeStatus.RUNNING)
         await self._emit(run, EventType.NODE_STARTED, node_id=node.id, payload={"attempt": 1})
+        if persist_run_state:
+            await self._store.save_run(run)
 
         t0 = time.monotonic()
         try:
@@ -1160,6 +1274,7 @@ class WorkflowExecutionEngine:
                     trigger_payload=trigger_payload,
                     inline_limit=inline_limit,
                     loop_vars=loop_vars,
+                    persist_run_state=False,
                 )
 
     async def _handle_node_error(
@@ -1338,4 +1453,8 @@ class WorkflowExecutionEngine:
             node_id=node_id,
             payload=payload or {},
         )
-        await self._event_sink.emit(event)
+        stored_event = await self._event_sink.emit(event)
+        self._event_seq[run.id] = max(
+            seq,
+            stored_event.sequence if stored_event is not None else seq,
+        )

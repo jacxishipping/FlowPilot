@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from flowpilot_engine import ActivityTask, ApprovalSignal, task_queue_for_pool
-from flowpilot_schema import PayloadRef, WorkerPool, WorkflowVersion
+from temporalio.exceptions import WorkflowAlreadyStartedError
+
+from flowpilot_engine import ApprovalSignal, task_queue_for_pool
+from flowpilot_schema import WorkerPool
 
 
 class TemporalDispatchClient:
@@ -35,35 +37,20 @@ class TemporalDispatchClient:
         self,
         *,
         run_id: UUID,
-        version: WorkflowVersion,
-        trigger_input: dict[str, Any],
+        organization_id: UUID,
     ) -> tuple[str, str]:
-        """Start FlowPilotDurableWorkflow and return (temporal_workflow_id, temporal_run_id)."""
+        """Start a durable engine-backed workflow for an already persisted run."""
         client = await self._get_client()
         wf_id = f"flowpilot-run-{run_id}"
-        tasks = [
-            ActivityTask(
-                run_id=run_id,
-                organization_id=version.organization_id,
-                workflow_id=version.workflow_id,
-                workflow_version_id=version.id,
-                node_id=node.id,
-                node_type=node.type,
-                worker_pool=node.policy.worker_pool or WorkerPool.WORKFLOW,
-                resolved_config_ref=PayloadRef(
-                    inline={**node.config, "_trigger_input": trigger_input}
-                ),
-                credential_bindings=node.credentials,
-                timeout_ms=node.policy.timeout_ms,
-            ).model_dump(mode="json")
-            for node in version.definition.graph.nodes
-        ]
-        handle = await client.start_workflow(
-            "FlowPilotDurableWorkflow",
-            tasks,
-            id=wf_id,
-            task_queue=task_queue_for_pool(WorkerPool.WORKFLOW),
-        )
+        try:
+            handle = await client.start_workflow(
+                "FlowPilotDurableWorkflow",
+                {"run_id": str(run_id), "organization_id": str(organization_id)},
+                id=wf_id,
+                task_queue=task_queue_for_pool(WorkerPool.WORKFLOW),
+            )
+        except WorkflowAlreadyStartedError:
+            handle = client.get_workflow_handle(wf_id)
         t_run_id = getattr(handle, "first_execution_run_id", None) or str(run_id)
         return wf_id, str(t_run_id)
 

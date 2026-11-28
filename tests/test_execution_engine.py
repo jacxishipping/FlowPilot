@@ -21,6 +21,7 @@ from flowpilot import (
 )
 from flowpilot_engine import (
     InMemoryEventSink,
+    InMemoryExecutionStore,
     WorkflowExecutionEngine,
     WorkflowExecutionError,
     format_sse,
@@ -659,3 +660,46 @@ async def test_http_node_and_bounded_agent_tool_gateway_and_metering() -> None:
     assert rogue_run.status == RunStatus.FAILED
     assert rogue_run.error is not None
     assert rogue_run.error.code == "AGENT_TOOL_NOT_ALLOWED"
+
+
+@pytest.mark.asyncio
+async def test_node_running_state_is_persisted_before_side_effects() -> None:
+    store = InMemoryExecutionStore()
+
+    class _CheckpointNode(BaseNode[EmptyConfig, Any]):
+        metadata: ClassVar[NodeMetadata] = NodeMetadata(
+            type="test.checkpoint",
+            name="Checkpoint",
+        )
+        config_model: ClassVar[type[EmptyConfig]] = EmptyConfig
+        execution_store: ClassVar[InMemoryExecutionStore] = store
+
+        async def execute(self, config: EmptyConfig, ctx: ExecutionContext) -> NodeResult:
+            persisted = await self.execution_store.get_run(
+                ctx.run_id,
+                ctx.organization_id,
+            )
+            assert persisted is not None
+            assert persisted.node_executions["action"].status == NodeStatus.RUNNING
+            return NodeResult(output={"checkpointed": True})
+
+    registry = create_default_registry()
+    registry.register(_CheckpointNode)
+    engine = WorkflowExecutionEngine(
+        registry=registry,
+        store=store,
+        sleep_fn=_instant_sleep,
+    )
+    definition = WorkflowDefinition(
+        name="Persist Running State",
+        graph=WorkflowGraph(
+            nodes=[
+                NodeDefinition(id="start", type="core.manual_trigger"),
+                NodeDefinition(id="action", type="test.checkpoint"),
+            ],
+            edges=[EdgeDefinition(id="edge", source="start", target="action")],
+        ),
+    )
+
+    run = await engine.start_run(WorkflowVersion.from_definition(definition, version_number=1))
+    assert run.status == RunStatus.SUCCEEDED

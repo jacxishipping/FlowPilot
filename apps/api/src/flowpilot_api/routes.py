@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from uuid import UUID, uuid4
 
@@ -672,16 +673,55 @@ async def start_workflow_run(
         changelog=ver_row.changelog,
     )
 
-    if request.app.state.settings.execution_mode == "temporal":
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Temporal execution is not ready for production workflows. "
-                "Set FLOWPILOT_EXECUTION_MODE=local to run workflows."
-            ),
-        )
-
     engine: WorkflowExecutionEngine = request.app.state.engine
+    if request.app.state.settings.execution_mode == "temporal":
+        if not request.app.state.settings.use_s3_artifacts:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Temporal execution requires shared artifact storage. "
+                    "Set FLOWPILOT_USE_S3_ARTIFACTS=true and configure the S3-compatible store."
+                ),
+            )
+
+        try:
+            run = await engine.prepare_run(
+                version,
+                organization_id=tenant.organization_id,
+                trigger_input=body.trigger_input,
+                trigger_type=body.trigger_type,
+                idempotency_key=idempotency_key,
+            )
+            if not run.temporal_run_id:
+                if not run.temporal_workflow_id:
+                    run.temporal_workflow_id = f"flowpilot-run-{run.id}"
+                    await request.app.state.execution_store.save_run(run)
+                temporal_id, temporal_run_id = (
+                    await request.app.state.temporal_dispatch.start_workflow_run(
+                        run_id=run.id,
+                        organization_id=run.organization_id,
+                    )
+                )
+                run.temporal_workflow_id = temporal_id
+                run.temporal_run_id = temporal_run_id
+                await request.app.state.execution_store.update_temporal_metadata(
+                    run.id,
+                    organization_id=run.organization_id,
+                    temporal_workflow_id=temporal_id,
+                    temporal_run_id=temporal_run_id,
+                )
+                latest_run = await engine.store.get_run(run.id, run.organization_id)
+                if latest_run is not None:
+                    run = latest_run
+        except WorkflowExecutionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Temporal is unavailable; the queued run can be retried safely.",
+            ) from exc
+        return run.model_dump(mode="json")
+
     try:
         run = await engine.start_run(
             version,
@@ -761,7 +801,6 @@ async def stream_run_events(
         start_seq = max(start_seq, int(last_event_id))
 
     event_sink = request.app.state.event_sink
-    event_bus = request.app.state.event_bus
     store = request.app.state.execution_store
 
     async def _event_generator() -> AsyncIterator[str]:
@@ -783,19 +822,28 @@ async def stream_run_events(
         if latest is None or latest.status.is_terminal:
             return
 
-        # Live push subscription via EventBus (zero polling)
-        async for live_evt in event_bus.subscribe(run_id):
-            if live_evt.sequence <= cursor:
-                continue
-            cursor = live_evt.sequence
-            yield format_sse(live_evt)
-            if live_evt.event_type.value in {
-                "run.succeeded",
-                "run.failed",
-                "run.canceled",
-                "run.timed_out",
-            } or await request.is_disconnected():
-                break
+        # Persisted polling works across API replicas and execution workers.
+        while not await request.is_disconnected():
+            events = await event_sink.list_events(
+                run_id,
+                organization_id=tenant.organization_id,
+                after_sequence=cursor,
+            )
+            for event in events:
+                cursor = event.sequence
+                yield format_sse(event)
+                if event.event_type.value in {
+                    "run.succeeded",
+                    "run.failed",
+                    "run.canceled",
+                    "run.timed_out",
+                }:
+                    return
+
+            latest = await store.get_run(run_id, tenant.organization_id)
+            if latest is None or latest.status.is_terminal:
+                return
+            await asyncio.sleep(1)
 
     return StreamingResponse(
         _event_generator(),
@@ -811,10 +859,27 @@ async def cancel_run(
     tenant: TenantContext = Depends(get_tenant_context),
 ) -> dict[str, object]:
     engine: WorkflowExecutionEngine = request.app.state.engine
+    prior_run = await engine.store.get_run(run_id, tenant.organization_id)
     try:
         run = await engine.cancel_run(run_id, organization_id=tenant.organization_id)
     except WorkflowExecutionError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if (
+        prior_run is not None
+        and not prior_run.status.is_terminal
+        and run.temporal_workflow_id
+    ):
+        try:
+            await request.app.state.temporal_dispatch.cancel_workflow(
+                temporal_workflow_id=run.temporal_workflow_id
+            )
+        except Exception as exc:
+            # The persisted cancellation is authoritative; the worker also checks run state
+            # between graph batches if Temporal is temporarily unreachable.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Run cancellation was recorded, but Temporal could not be signaled.",
+            ) from exc
     return run.model_dump(mode="json")
 
 
@@ -872,22 +937,38 @@ async def decide_approval(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.")
 
     if request.app.state.settings.execution_mode == "temporal":
-        run_row = await session.get(WorkflowRunModel, approval_row.run_id)
-        if run_row is not None and run_row.temporal_workflow_id:
-            await request.app.state.temporal_dispatch.signal_approval(
-                temporal_workflow_id=run_row.temporal_workflow_id,
-                signal=ApprovalSignal(
-                    approval_id=approval_id,
-                    approved=body.approved,
-                    decided_by=tenant.actor,
-                    comment=body.comment,
-                ),
+        if approval_row.decision != "pending":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Approval has already been decided.",
             )
-            return {
-                "signaled": True,
-                "temporal_workflow_id": run_row.temporal_workflow_id,
-                "approval_id": str(approval_id),
-            }
+        run_row = await session.get(WorkflowRunModel, approval_row.run_id)
+        if run_row is None or run_row.organization_id != tenant.organization_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found.")
+        if run_row.status != RunStatus.WAITING_APPROVAL.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Run is not waiting for approval.",
+            )
+        if not run_row.temporal_workflow_id:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The run has no registered Temporal workflow to receive this approval.",
+            )
+        await request.app.state.temporal_dispatch.signal_approval(
+            temporal_workflow_id=run_row.temporal_workflow_id,
+            signal=ApprovalSignal(
+                approval_id=approval_id,
+                approved=body.approved,
+                decided_by=tenant.actor,
+                comment=body.comment,
+            ),
+        )
+        return {
+            "signaled": True,
+            "temporal_workflow_id": run_row.temporal_workflow_id,
+            "approval_id": str(approval_id),
+        }
 
     engine: WorkflowExecutionEngine = request.app.state.engine
     try:

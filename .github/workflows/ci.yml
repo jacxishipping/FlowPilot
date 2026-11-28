@@ -41,7 +41,10 @@ jobs:
     env:
       FLOWPILOT_DATABASE_URL: postgresql+asyncpg://flowpilot_app:ci-flowpilot-app@localhost:5432/flowpilot
       FLOWPILOT_TEST_POSTGRES_URL: postgresql+asyncpg://flowpilot_app:ci-flowpilot-app@localhost:5432/flowpilot
-      FLOWPILOT_POSTGRES_ADMIN_URL: postgresql+asyncpg://flowpilot:flowpilot@localhost:5432/flowpilot
+      POSTGRES_USER: flowpilot
+      POSTGRES_PASSWORD: flowpilot
+      POSTGRES_DB: flowpilot
+      FLOWPILOT_DB_APP_PASSWORD: ci-flowpilot-app
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -51,31 +54,12 @@ jobs:
         run: uv sync
       - name: Provision least-privilege application role
         run: |
-          uv run python - <<'PY'
-          import asyncio
-          import os
-          from sqlalchemy import text
-          from sqlalchemy.ext.asyncio import create_async_engine
-
-          async def main():
-              engine = create_async_engine(os.environ["FLOWPILOT_POSTGRES_ADMIN_URL"])
-              async with engine.begin() as conn:
-                  await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
-                  await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "vector"'))
-                  await conn.execute(text(
-                      "CREATE ROLE flowpilot_app LOGIN NOBYPASSRLS "
-                      "PASSWORD 'ci-flowpilot-app'"
-                  ))
-                  await conn.execute(text(
-                      "GRANT CONNECT, CREATE ON DATABASE flowpilot TO flowpilot_app"
-                  ))
-                  await conn.execute(text(
-                      "GRANT USAGE, CREATE ON SCHEMA public TO flowpilot_app"
-                  ))
-              await engine.dispose()
-
-          asyncio.run(main())
-          PY
+          export PGHOST=localhost PGPORT=5432 PGUSER="$POSTGRES_USER"
+          export PGPASSWORD="$POSTGRES_PASSWORD" PGDATABASE="$POSTGRES_DB"
+          psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS "pgcrypto"'
+          psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS "vector"'
+          bash infrastructure/compose/init-flowpilot-app.sh
+          bash infrastructure/compose/init-flowpilot-app.sh
       - name: Apply Alembic migrations (pgvector + FORCE RLS)
         run: uv run alembic upgrade head
       - name: Run live PostgreSQL RLS & pgvector test
@@ -122,5 +106,5 @@ jobs:
           FLOWPILOT_DATABASE_URL=sqlite+aiosqlite:///./ci_e2e.db FLOWPILOT_AUTO_CREATE_TABLES=true \
             uv run uvicorn flowpilot_api.app:app --host 127.0.0.1 --port 8000 &
           (cd apps/web && NEXT_PUBLIC_API_URL=http://127.0.0.1:8000 npm run dev) &
-          npx wait-on http://127.0.0.1:8000/health http://127.0.0.1:3000 -t 60000
+          npx wait-on http://127.0.0.1:8000/health/ready http://127.0.0.1:3000 -t 60000
           cd apps/web && npx playwright test

@@ -15,7 +15,7 @@ services:
     plan: free
     dockerfilePath: ./infrastructure/docker/api.Dockerfile
     dockerContext: .
-    healthCheckPath: /health
+    healthCheckPath: /health/ready
     autoDeploy: true
     envVars:
       - key: FLOWPILOT_ENVIRONMENT

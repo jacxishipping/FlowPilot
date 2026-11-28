@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -57,6 +60,69 @@ class Settings(BaseSettings):
                 item = f"https://{item}"
             origins.append(item)
         return origins
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> Settings:
+        """Reject unsafe development defaults and transport settings in production."""
+        if self.environment.lower() not in {"production", "prod"}:
+            return self
+
+        secrets = {
+            "FLOWPILOT_MASTER_KEY": self.master_key,
+            "FLOWPILOT_SESSION_SECRET": self.session_secret,
+            "FLOWPILOT_WEBHOOK_SIGNING_SECRET": self.webhook_signing_secret,
+            "FLOWPILOT_STRIPE_WEBHOOK_SECRET": self.stripe_webhook_secret,
+        }
+        development_secrets = {
+            "flowpilot-dev-only-insecure-master-key-change-me",
+            "flowpilot-dev-session-secret-change-me",
+            "flowpilot-dev-webhook-secret-change-me",
+            "whsec_flowpilot_dev_change_me",
+        }
+        weak = [
+            name
+            for name, value in secrets.items()
+            if len(value.encode("utf-8")) < 32
+            or value in development_secrets
+            or re.search(r"change[-_ ]?me|replace[-_ ]?with|dev[-_ ]only|insecure", value, re.I)
+        ]
+        if weak:
+            raise ValueError(
+                "Production secrets must be at least 32 bytes: " + ", ".join(weak)
+            )
+
+        parsed_database_url = urlsplit(self.database_url)
+        if (
+            parsed_database_url.scheme not in {"postgres", "postgresql", "postgresql+asyncpg"}
+            or parsed_database_url.hostname is None
+        ):
+            raise ValueError("Production requires a PostgreSQL database URL.")
+        if self.auto_create_tables:
+            raise ValueError("FLOWPILOT_AUTO_CREATE_TABLES must be false in production.")
+        if self.allow_private_networks:
+            raise ValueError("FLOWPILOT_ALLOW_PRIVATE_NETWORKS must be false in production.")
+
+        origins = self.cors_origin_list()
+        if not origins or any(
+            urlsplit(origin).scheme != "https"
+            or not urlsplit(origin).netloc
+            or urlsplit(origin).path
+            or urlsplit(origin).query
+            or urlsplit(origin).fragment
+            for origin in origins
+        ):
+            raise ValueError("Production CORS origins must be explicit HTTPS origins.")
+        if self.cors_origin_regex:
+            regex = self.cors_origin_regex
+            if not regex.startswith("^https://") or not regex.endswith("$"):
+                raise ValueError("Production CORS origin regex must be anchored to HTTPS.")
+            if re.search(r"\.\*|\.\+", regex):
+                raise ValueError("Production CORS origin regex cannot contain broad wildcards.")
+            try:
+                re.compile(regex)
+            except re.error as exc:
+                raise ValueError("Production CORS origin regex is invalid.") from exc
+        return self
 
 
 def normalize_async_database_url(url: str) -> str:

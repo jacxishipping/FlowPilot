@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
+from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from flowpilot import (
     NodeTestHarness,
@@ -29,7 +30,13 @@ from flowpilot_agents import (
 )
 from flowpilot_api import Settings, create_app
 from flowpilot_api.auth import create_session_token
-from flowpilot_api.db.models import OrganizationMemberModel, OrganizationModel
+from flowpilot_api.db.models import (
+    ApprovalModel,
+    OrganizationMemberModel,
+    OrganizationModel,
+    WorkflowRunModel,
+)
+from flowpilot_api.temporal_dispatch import TemporalDispatchClient
 from flowpilot_credentials import (
     AwsKmsProvider,
     CustomerManagedKeyProvider,
@@ -39,6 +46,7 @@ from flowpilot_credentials import (
     VaultTransitKmsProvider,
 )
 from flowpilot_engine import (
+    ApprovalSignal,
     CircuitBreaker,
     CircuitOpenError,
     CircuitState,
@@ -46,7 +54,7 @@ from flowpilot_engine import (
 )
 from flowpilot_observability import OtlpConfig, configure_otlp_tracing
 from flowpilot_policy import Role
-from flowpilot_schema import EventType, ExecutionEvent
+from flowpilot_schema import EventType, ExecutionEvent, RunStatus
 from flowpilot_worker_browser import BrowserAutomationNode, BrowserExtractResult
 
 
@@ -291,6 +299,15 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
     class _FakeTemporalClient:
         async def start_workflow(self, name: str, arg: Any, **kwargs: Any) -> Any:
             temporal_started.append({"name": name, "id": kwargs["id"], "tasks": arg})
+            async with app.state.session_factory() as session:
+                started_run = await session.get(WorkflowRunModel, UUID(arg["run_id"]))
+                assert started_run is not None
+                started_run.status = RunStatus.RUNNING.value
+                started_run.run_state_json = {
+                    **started_run.run_state_json,
+                    "status": RunStatus.RUNNING.value,
+                }
+                await session.commit()
             return _FakeTemporalHandle()
 
         def get_workflow_handle(self, wf_id: str) -> Any:
@@ -300,6 +317,7 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
         database_url=f"sqlite+aiosqlite:///{db_file.as_posix()}",
         auto_create_tables=True,
         session_secret="test-jwt-secret-key",
+        use_s3_artifacts=True,
     )
     app = create_app(
         settings,
@@ -489,7 +507,7 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
         assert safe_sub.json()["scan_passed"] is True
         assert safe_sub.json()["signature"] is not None
 
-        # 7. Incomplete Temporal execution fails closed instead of accepting an untracked run.
+        # 7. Temporal mode persists and dispatches a tracked run.
         await client.post(
             f"/api/v1/workflows/{wf_ids[0]}/publish",
             headers=jwt_headers,
@@ -501,10 +519,46 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
             headers=jwt_headers,
             json={"trigger_input": {"hello": "temporal"}},
         )
-        assert temporal_response.status_code == 503
-        assert "not ready" in temporal_response.json()["error"]["message"]
-        assert temporal_started == []
-        assert temporal_signals == []
+        assert temporal_response.status_code == 201
+        temporal_run = temporal_response.json()
+        assert temporal_run["status"] == RunStatus.RUNNING.value
+        assert temporal_run["temporal_workflow_id"] == f"flowpilot-run-{temporal_run['id']}"
+        assert temporal_started == [
+            {
+                "name": "FlowPilotDurableWorkflow",
+                "id": temporal_run["temporal_workflow_id"],
+                "tasks": {
+                    "run_id": temporal_run["id"],
+                    "organization_id": reg_data["organization_id"],
+                },
+            }
+        ]
+        async with app.state.session_factory() as session:
+            stored_run = await session.get(WorkflowRunModel, UUID(temporal_run["id"]))
+            assert stored_run is not None
+            stored_run.status = RunStatus.WAITING_APPROVAL.value
+            approval = ApprovalModel(
+                organization_id=UUID(reg_data["organization_id"]),
+                run_id=stored_run.id,
+                node_id="approve",
+                title="Approve operation",
+            )
+            session.add(approval)
+            await session.commit()
+            approval_id = approval.id
+
+        approval_response = await client.post(
+            f"/api/v1/approvals/{approval_id}/decision",
+            headers=jwt_headers,
+            json={"approved": True, "comment": "Approved for test"},
+        )
+        assert approval_response.status_code == 200
+        assert approval_response.json()["signaled"] is True
+        assert temporal_signals[0]["name"] == "approval_decision"
+        signal = ApprovalSignal.model_validate(temporal_signals[0]["payload"])
+        assert signal.approval_id == approval_id
+        assert signal.approved is True
+        assert signal.comment == "Approved for test"
 
         # 8. Live EventBus pub/sub & SqlAlchemyVectorMemoryStore tenant isolation
         bus = InMemoryEventBus()
@@ -528,7 +582,6 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
         )
         await task
         assert received == [1]
-
         mem_store = SqlAlchemyVectorMemoryStore(app.state.session_factory)
         agent_uuid = uuid4()
         await mem_store.remember(
@@ -551,3 +604,33 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
         )
         assert other_recalled == []
         assert base64.b64encode(b"ok") == b"b2s="
+
+
+@pytest.mark.asyncio
+async def test_temporal_dispatch_attaches_to_already_started_workflow() -> None:
+    started_ids: list[str] = []
+
+    class _Handle:
+        first_execution_run_id = "temporal-existing-run"
+
+    class _AlreadyStartedClient:
+        async def start_workflow(self, name: str, arg: Any, **kwargs: Any) -> Any:
+            started_ids.append(kwargs["id"])
+            raise WorkflowAlreadyStartedError(kwargs["id"], name)
+
+        def get_workflow_handle(self, workflow_id: str) -> _Handle:
+            assert workflow_id == started_ids[-1]
+            return _Handle()
+
+    run_id = uuid4()
+    dispatch = TemporalDispatchClient(
+        address="temporal:7233",
+        client=_AlreadyStartedClient(),
+    )
+    workflow_id, temporal_run_id = await dispatch.start_workflow_run(
+        run_id=run_id,
+        organization_id=uuid4(),
+    )
+    assert started_ids == [f"flowpilot-run-{run_id}"]
+    assert workflow_id == started_ids[0]
+    assert temporal_run_id == "temporal-existing-run"

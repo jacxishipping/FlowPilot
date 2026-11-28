@@ -13,7 +13,7 @@ from flowpilot_schema import ExecutionEvent
 class EventSink(Protocol):
     """Sink receiving ordered execution events for audit trails and real-time UI streaming."""
 
-    async def emit(self, event: ExecutionEvent) -> None: ...
+    async def emit(self, event: ExecutionEvent) -> ExecutionEvent | None: ...
 
 
 class InMemoryEventSink:
@@ -22,8 +22,9 @@ class InMemoryEventSink:
     def __init__(self) -> None:
         self._events: dict[UUID, list[ExecutionEvent]] = defaultdict(list)
 
-    async def emit(self, event: ExecutionEvent) -> None:
+    async def emit(self, event: ExecutionEvent) -> ExecutionEvent:
         self._events[event.run_id].append(event)
+        return event
 
     def get_events(self, run_id: UUID) -> list[ExecutionEvent]:
         return list(self._events.get(run_id, ()))
