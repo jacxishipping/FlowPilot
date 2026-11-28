@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,11 +17,13 @@ class Settings(BaseSettings):
     environment: str = "development"
     api_host: str = "0.0.0.0"
     api_port: int = 8000
-    database_url: str = "postgresql+asyncpg://flowpilot:flowpilot@localhost:5432/flowpilot"
+    database_url: str = (
+        "postgresql+asyncpg://flowpilot_app:flowpilot-app-dev-only@localhost:5432/flowpilot"
+    )
     redis_url: str = "redis://localhost:6379/0"
     temporal_address: str = "localhost:7233"
     temporal_namespace: str = "default"
-    execution_mode: str = "local"  # 'local' or 'temporal'
+    execution_mode: Literal["local", "temporal"] = "local"
     master_key: str = "flowpilot-dev-only-insecure-master-key-change-me"
     active_key_id: str = "local-v1"
     session_secret: str = "flowpilot-dev-session-secret-change-me"

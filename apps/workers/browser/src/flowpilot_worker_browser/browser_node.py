@@ -41,7 +41,10 @@ class BrowserDriver(Protocol):
 
 
 class PlaywrightBrowserDriver:
-    """Headless Chromium driver backed by Playwright (runs inside isolated browser worker pool)."""
+    """Headless Chromium driver that revalidates every navigation and subresource request."""
+
+    def __init__(self, *, allowed_domains: list[str] | None = None) -> None:
+        self._allowed_domains = tuple(allowed_domains or ())
 
     async def navigate_and_extract(
         self,
@@ -64,6 +67,19 @@ class PlaywrightBrowserDriver:
             browser = await p.chromium.launch(headless=True)
             try:
                 page = await browser.new_page()
+                async def guard_request(route: Any) -> None:
+                    try:
+                        validate_outbound_url(
+                            route.request.url,
+                            allowed_domains=self._allowed_domains,
+                            allow_private_networks=False,
+                        )
+                    except Exception:
+                        await route.abort("blockedbyclient")
+                    else:
+                        await route.continue_()
+
+                await page.route("**/*", guard_request)
                 await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                 if wait_for_selector:
                     await page.wait_for_selector(wait_for_selector, timeout=timeout_ms)
@@ -123,7 +139,11 @@ class BrowserAutomationNode(BaseNode[BrowserNavigateExtractConfig, Any]):
             resolve_dns=driver is None,
         )
 
-        active_driver: BrowserDriver = driver or PlaywrightBrowserDriver()
+        if driver is None:
+            raise ConfigurationError(
+                "Browser execution requires an operator-provided isolated 'browser_driver'."
+            )
+        active_driver = driver
         res = await active_driver.navigate_and_extract(
             url=config.url,
             selectors=config.selectors,

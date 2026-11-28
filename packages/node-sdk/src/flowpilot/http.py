@@ -144,6 +144,10 @@ class ControlledHttpClient:
     ) -> HttpResponseData:
         """Perform an SSRF-checked HTTP request with hop-by-hop redirect validation."""
         current_url = url
+        request_headers = dict(headers or {})
+        request_params = params
+        request_json = json_body
+        request_body = body
         redirects_remaining = MAX_REDIRECTS if follow_redirects else 0
         timeout = httpx.Timeout(timeout_seconds or self._default_timeout)
 
@@ -164,10 +168,10 @@ class ControlledHttpClient:
                     response = await client.request(
                         method=method.upper(),
                         url=current_url,
-                        headers=headers,
-                        params=params,
-                        json=json_body,
-                        content=body,
+                        headers=request_headers,
+                        params=request_params,
+                        json=request_json,
+                        content=request_body,
                     )
                 except httpx.TimeoutException as exc:
                     raise RetryableNodeError(
@@ -187,7 +191,27 @@ class ControlledHttpClient:
                             code="HTTP_MAX_REDIRECTS",
                         )
                     redirects_remaining -= 1
-                    current_url = urljoin(current_url, response.headers["location"])
+                    next_url = urljoin(current_url, response.headers["location"])
+                    if _url_origin(next_url) != _url_origin(current_url):
+                        if request_json is not None or request_body is not None:
+                            raise SecurityPolicyError(
+                                "Cross-origin redirects for requests with a body are blocked.",
+                                code="HTTP_CROSS_ORIGIN_REDIRECT_BLOCKED",
+                            )
+                        sensitive_headers = {
+                            "authorization",
+                            "proxy-authorization",
+                            "cookie",
+                            "x-api-key",
+                            "x-auth-token",
+                        }
+                        request_headers = {
+                            name: value
+                            for name, value in request_headers.items()
+                            if name.lower() not in sensitive_headers
+                        }
+                        request_params = None
+                    current_url = next_url
                     continue
 
                 raw = response.content
@@ -214,3 +238,13 @@ class ControlledHttpClient:
                     body_json=body_json,
                     url=str(response.url),
                 )
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port

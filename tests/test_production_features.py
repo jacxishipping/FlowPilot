@@ -29,7 +29,7 @@ from flowpilot_agents import (
 )
 from flowpilot_api import Settings, create_app
 from flowpilot_api.auth import create_session_token
-from flowpilot_api.db.models import ApprovalModel, OrganizationMemberModel, OrganizationModel
+from flowpilot_api.db.models import OrganizationMemberModel, OrganizationModel
 from flowpilot_credentials import (
     AwsKmsProvider,
     CustomerManagedKeyProvider,
@@ -489,46 +489,22 @@ async def test_jwt_auth_rbac_oauth2_pagination_billing_marketplace_and_temporal(
         assert safe_sub.json()["scan_passed"] is True
         assert safe_sub.json()["signature"] is not None
 
-        # 7. Temporal dispatch mode starts FlowPilotDurableWorkflow & signals approvals
+        # 7. Incomplete Temporal execution fails closed instead of accepting an untracked run.
         await client.post(
             f"/api/v1/workflows/{wf_ids[0]}/publish",
             headers=jwt_headers,
             json={"activate": True},
         )
         app.state.settings.execution_mode = "temporal"
-        t_run = (
-            await client.post(
-                f"/api/v1/workflows/{wf_ids[0]}/runs",
-                headers=jwt_headers,
-                json={"trigger_input": {"hello": "temporal"}},
-            )
-        ).json()
-        assert t_run["temporal_workflow_id"].startswith("flowpilot-run-")
-        assert len(temporal_started) == 1
-
-        # Seed a pending approval on the temporal run and send signal
-        app_id = uuid4()
-        async with app.state.session_factory() as session:
-            session.add(
-                ApprovalModel(
-                    id=app_id,
-                    organization_id=UUID(reg_data["organization_id"]),
-                    run_id=UUID(t_run["id"]),
-                    node_id="gate",
-                    title="Approve temporal step",
-                )
-            )
-            await session.commit()
-
-        sig_resp = (
-            await client.post(
-                f"/api/v1/approvals/{app_id}/decision",
-                headers=jwt_headers,
-                json={"approved": True, "comment": "go"},
-            )
-        ).json()
-        assert sig_resp["signaled"] is True
-        assert temporal_signals[0]["name"] == "approval_decision"
+        temporal_response = await client.post(
+            f"/api/v1/workflows/{wf_ids[0]}/runs",
+            headers=jwt_headers,
+            json={"trigger_input": {"hello": "temporal"}},
+        )
+        assert temporal_response.status_code == 503
+        assert "not ready" in temporal_response.json()["error"]["message"]
+        assert temporal_started == []
+        assert temporal_signals == []
 
         # 8. Live EventBus pub/sub & SqlAlchemyVectorMemoryStore tenant isolation
         bus = InMemoryEventBus()

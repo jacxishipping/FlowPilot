@@ -8,7 +8,13 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from flowpilot_api.db.models import WorkflowModel, WorkflowTriggerModel, WorkflowVersionModel
+from flowpilot_api.db.models import (
+    OrganizationModel,
+    WorkflowModel,
+    WorkflowTriggerModel,
+    WorkflowVersionModel,
+)
+from flowpilot_api.db.session import set_tenant_rls_context
 from flowpilot_engine import WorkflowExecutionEngine
 from flowpilot_schema import WorkflowDefinition, WorkflowVersion
 
@@ -79,45 +85,54 @@ class TriggerScheduler:
         dispatched_run_ids: list[UUID] = []
 
         async with self._session_factory() as session:
-            stmt = select(WorkflowTriggerModel).where(
-                WorkflowTriggerModel.enabled.is_(True),
-                WorkflowTriggerModel.trigger_type == "schedule",
-            )
-            triggers = (await session.execute(stmt)).scalars().all()
-
-            for trig in triggers:
-                cron_expr = str(trig.config.get("cron", "")).strip()
-                if not cron_expr or not cron_matches(cron_expr, ts):
-                    continue
-
-                wf = await session.get(WorkflowModel, trig.workflow_id)
-                if wf is None or not wf.is_active or wf.active_version_id is None:
-                    continue
-                ver_row = await session.get(WorkflowVersionModel, wf.active_version_id)
-                if ver_row is None:
-                    continue
-
-                version = WorkflowVersion(
-                    id=ver_row.id,
-                    workflow_id=ver_row.workflow_id,
-                    organization_id=ver_row.organization_id,
-                    version_number=ver_row.version_number,
-                    definition=WorkflowDefinition.model_validate(ver_row.definition_json),
-                    content_hash=ver_row.content_hash,
-                    published_at=ver_row.published_at,
-                    published_by=ver_row.published_by,
-                    changelog=ver_row.changelog,
+            organization_ids = (
+                await session.execute(select(OrganizationModel.id))
+            ).scalars().all()
+            for organization_id in organization_ids:
+                await set_tenant_rls_context(session, organization_id)
+                stmt = select(WorkflowTriggerModel).where(
+                    WorkflowTriggerModel.organization_id == organization_id,
+                    WorkflowTriggerModel.enabled.is_(True),
+                    WorkflowTriggerModel.trigger_type == "schedule",
                 )
+                triggers = (await session.execute(stmt)).scalars().all()
 
-                # Deterministic per-minute idempotency key guarantees restarts never double-fire
-                idem_key = f"sched:{trig.id}:{bucket_key}"
-                run = await self._engine.start_run(
-                    version,
-                    organization_id=wf.organization_id,
-                    trigger_input={"scheduled_at": ts.isoformat(), "trigger_id": str(trig.id)},
-                    trigger_type="schedule",
-                    idempotency_key=idem_key,
-                )
-                dispatched_run_ids.append(run.id)
+                for trig in triggers:
+                    cron_expr = str(trig.config.get("cron", "")).strip()
+                    if not cron_expr or not cron_matches(cron_expr, ts):
+                        continue
+
+                    wf = await session.get(WorkflowModel, trig.workflow_id)
+                    if wf is None or not wf.is_active or wf.active_version_id is None:
+                        continue
+                    ver_row = await session.get(WorkflowVersionModel, wf.active_version_id)
+                    if ver_row is None:
+                        continue
+
+                    version = WorkflowVersion(
+                        id=ver_row.id,
+                        workflow_id=ver_row.workflow_id,
+                        organization_id=ver_row.organization_id,
+                        version_number=ver_row.version_number,
+                        definition=WorkflowDefinition.model_validate(ver_row.definition_json),
+                        content_hash=ver_row.content_hash,
+                        published_at=ver_row.published_at,
+                        published_by=ver_row.published_by,
+                        changelog=ver_row.changelog,
+                    )
+
+                    # Deterministic per-minute idempotency key guarantees restarts never double-fire
+                    idem_key = f"sched:{trig.id}:{bucket_key}"
+                    run = await self._engine.start_run(
+                        version,
+                        organization_id=organization_id,
+                        trigger_input={
+                            "scheduled_at": ts.isoformat(),
+                            "trigger_id": str(trig.id),
+                        },
+                        trigger_type="schedule",
+                        idempotency_key=idem_key,
+                    )
+                    dispatched_run_ids.append(run.id)
 
         return dispatched_run_ids

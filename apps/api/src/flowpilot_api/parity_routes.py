@@ -39,6 +39,7 @@ from flowpilot_api.db.models import (
     WorkflowRunModel,
     WorkflowVersionModel,
 )
+from flowpilot_api.db.session import set_tenant_rls_context
 from flowpilot_engine import WorkflowExecutionEngine
 from flowpilot_expressions import ExpressionError, resolve_value
 from flowpilot_schema import (
@@ -72,6 +73,7 @@ def build_data_table_service(
         row_id: str | None,
     ) -> dict[str, Any]:
         async with session_factory() as session:
+            await set_tenant_rls_context(session, organization_id)
             tbl = (
                 await session.execute(
                     select(DataTableModel).where(
@@ -152,6 +154,7 @@ def build_knowledge_search_service(
     ) -> list[dict[str, Any]]:
         q_vec = deterministic_embed(query)
         async with session_factory() as session:
+            await set_tenant_rls_context(session, organization_id)
             stmt = select(KnowledgeChunkModel).where(
                 KnowledgeChunkModel.organization_id == organization_id
             )

@@ -103,9 +103,11 @@ class ExecutionStore(Protocol):
     """Repository protocol for workflow versions and durable workflow runs."""
 
     async def save_version(self, version: WorkflowVersion) -> None: ...
-    async def get_version(self, version_id: UUID) -> WorkflowVersion | None: ...
+    async def get_version(
+        self, version_id: UUID, organization_id: UUID
+    ) -> WorkflowVersion | None: ...
     async def save_run(self, run: WorkflowRun) -> None: ...
-    async def get_run(self, run_id: UUID) -> WorkflowRun | None: ...
+    async def get_run(self, run_id: UUID, organization_id: UUID) -> WorkflowRun | None: ...
     async def find_run_by_idempotency_key(
         self,
         *,
@@ -126,8 +128,13 @@ class InMemoryExecutionStore:
     async def save_version(self, version: WorkflowVersion) -> None:
         self._versions[version.id] = version
 
-    async def get_version(self, version_id: UUID) -> WorkflowVersion | None:
-        return self._versions.get(version_id)
+    async def get_version(
+        self, version_id: UUID, organization_id: UUID
+    ) -> WorkflowVersion | None:
+        version = self._versions.get(version_id)
+        if version is None or version.organization_id != organization_id:
+            return None
+        return version
 
     async def save_run(self, run: WorkflowRun) -> None:
         self._runs[run.id] = run.model_copy(deep=True)
@@ -135,9 +142,11 @@ class InMemoryExecutionStore:
             key = (run.organization_id, run.workflow_id, run.idempotency_key)
             self._idempotency_index.setdefault(key, run.id)
 
-    async def get_run(self, run_id: UUID) -> WorkflowRun | None:
+    async def get_run(self, run_id: UUID, organization_id: UUID) -> WorkflowRun | None:
         run = self._runs.get(run_id)
-        return run.model_copy(deep=True) if run is not None else None
+        if run is None or run.organization_id != organization_id:
+            return None
+        return run.model_copy(deep=True)
 
     async def find_run_by_idempotency_key(
         self,
@@ -149,4 +158,4 @@ class InMemoryExecutionStore:
         run_id = self._idempotency_index.get((organization_id, workflow_id, idempotency_key))
         if run_id is None:
             return None
-        return await self.get_run(run_id)
+        return await self.get_run(run_id, organization_id)

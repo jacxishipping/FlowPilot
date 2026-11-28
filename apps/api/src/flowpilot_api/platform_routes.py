@@ -33,6 +33,7 @@ from flowpilot_api.auth import (
     get_tenant_context,
     hash_password,
     require_permission,
+    set_session_cookie,
     verify_password,
 )
 from flowpilot_api.db.models import (
@@ -47,6 +48,7 @@ from flowpilot_api.db.models import (
     WorkflowModel,
     WorkspaceModel,
 )
+from flowpilot_api.db.session import set_tenant_rls_context
 from flowpilot_policy import PlanTier, Role
 from flowpilot_schema import WorkflowDefinition
 
@@ -106,6 +108,8 @@ async def register_user(
     session.add_all([user, org])
     await session.flush()
 
+    await set_tenant_rls_context(session, org.id, user_id=user.id)
+
     member = OrganizationMemberModel(
         organization_id=org.id,
         user_id=user.id,
@@ -131,12 +135,11 @@ async def register_user(
         role=Role.OWNER,
         ttl_seconds=request.app.state.settings.session_ttl_seconds,
     )
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=request.app.state.settings.session_ttl_seconds,
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
     )
     return {
         "access_token": token,
@@ -167,6 +170,7 @@ async def login_user(
             detail="Invalid email or password.",
         )
 
+    await set_tenant_rls_context(session, None, user_id=user.id)
     memberships = (
         await session.execute(
             select(OrganizationMemberModel).where(OrganizationMemberModel.user_id == user.id)
@@ -197,12 +201,11 @@ async def login_user(
         role=role,
         ttl_seconds=request.app.state.settings.session_ttl_seconds,
     )
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=request.app.state.settings.session_ttl_seconds,
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
     )
     return {
         "access_token": token,
@@ -277,12 +280,11 @@ async def switch_organization(
         role=role,
         ttl_seconds=request.app.state.settings.session_ttl_seconds,
     )
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=request.app.state.settings.session_ttl_seconds,
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
     )
     return {
         "access_token": token,

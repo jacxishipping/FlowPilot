@@ -5,16 +5,18 @@ services:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-flowpilot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowpilot}
+      POSTGRES_USER: ${POSTGRES_USER:-flowpilot_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowpilot-admin-dev-only}
       POSTGRES_DB: ${POSTGRES_DB:-flowpilot}
+      FLOWPILOT_DB_APP_PASSWORD: ${FLOWPILOT_DB_APP_PASSWORD:-flowpilot-app-dev-only}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./init-flowpilot-app.sh:/docker-entrypoint-initdb.d/02-flowpilot-app.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flowpilot} -d ${POSTGRES_DB:-flowpilot}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flowpilot_admin} -d ${POSTGRES_DB:-flowpilot}"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -72,8 +74,8 @@ services:
     environment:
       DB: postgres12
       DB_PORT: 5432
-      POSTGRES_USER: ${POSTGRES_USER:-flowpilot}
-      POSTGRES_PWD: ${POSTGRES_PASSWORD:-flowpilot}
+      POSTGRES_USER: ${POSTGRES_USER:-flowpilot_admin}
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:-flowpilot-admin-dev-only}
       POSTGRES_SEEDS: postgres
       DBNAME: temporal
       VISIBILITY_DBNAME: temporal_visibility
@@ -105,7 +107,7 @@ services:
         condition: service_started
     environment:
       FLOWPILOT_ENVIRONMENT: ${FLOWPILOT_ENVIRONMENT:-development}
-      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-flowpilot}:${POSTGRES_PASSWORD:-flowpilot}@postgres:5432/${POSTGRES_DB:-flowpilot}
+      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://flowpilot_app:${FLOWPILOT_DB_APP_PASSWORD:-flowpilot-app-dev-only}@postgres:5432/${POSTGRES_DB:-flowpilot}
       FLOWPILOT_REDIS_URL: redis://redis:6379/0
       FLOWPILOT_TEMPORAL_ADDRESS: temporal:7233
       FLOWPILOT_S3_ENDPOINT_URL: http://minio:9000
@@ -127,9 +129,10 @@ services:
         condition: service_started
     environment:
       FLOWPILOT_WORKER_POOL: workflow
-      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-flowpilot}:${POSTGRES_PASSWORD:-flowpilot}@postgres:5432/${POSTGRES_DB:-flowpilot}
+      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://flowpilot_app:${FLOWPILOT_DB_APP_PASSWORD:-flowpilot-app-dev-only}@postgres:5432/${POSTGRES_DB:-flowpilot}
       FLOWPILOT_TEMPORAL_ADDRESS: temporal:7233
       FLOWPILOT_MASTER_KEY: ${FLOWPILOT_MASTER_KEY:-replace-with-strong-32-byte-secret-in-prod}
+      FLOWPILOT_DB_APP_PASSWORD: ${FLOWPILOT_DB_APP_PASSWORD:-flowpilot-app-dev-only}
 
   worker-integrations:
     build:
@@ -143,9 +146,10 @@ services:
         condition: service_started
     environment:
       FLOWPILOT_WORKER_POOL: integrations
-      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-flowpilot}:${POSTGRES_PASSWORD:-flowpilot}@postgres:5432/${POSTGRES_DB:-flowpilot}
+      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://flowpilot_app:${FLOWPILOT_DB_APP_PASSWORD:-flowpilot-app-dev-only}@postgres:5432/${POSTGRES_DB:-flowpilot}
       FLOWPILOT_TEMPORAL_ADDRESS: temporal:7233
       FLOWPILOT_MASTER_KEY: ${FLOWPILOT_MASTER_KEY:-replace-with-strong-32-byte-secret-in-prod}
+      FLOWPILOT_DB_APP_PASSWORD: ${FLOWPILOT_DB_APP_PASSWORD:-flowpilot-app-dev-only}
 
   web:
     build:

@@ -18,12 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from flowpilot import ControlledHttpClient
 from flowpilot_api.auth import (
-    SESSION_COOKIE_NAME,
     TenantContext,
     create_session_token,
     get_db_session,
     hash_password,
     require_permission,
+    set_session_cookie,
     verify_session_token,
 )
 from flowpilot_api.db.models import (
@@ -36,6 +36,7 @@ from flowpilot_api.db.models import (
     WorkflowModel,
     WorkflowVersionModel,
 )
+from flowpilot_api.db.session import set_tenant_rls_context
 from flowpilot_policy import Role
 from flowpilot_schema import WorkflowDefinition, WorkflowVersion
 
@@ -255,6 +256,8 @@ async def _jit_provision_sso_user(
         session.add(user)
         await session.flush()
 
+    await set_tenant_rls_context(session, organization_id, user_id=user.id)
+
     member = (
         await session.execute(
             select(OrganizationMemberModel).where(
@@ -338,7 +341,12 @@ async def sso_oidc_callback(
         organization_id=body.organization_id,
         role=role,
     )
-    response.set_cookie(SESSION_COOKIE_NAME, token, httponly=True, samesite="lax")
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
+    )
     return {
         "access_token": token,
         "user_id": str(user.id),
@@ -384,7 +392,12 @@ async def sso_saml_acs(
         organization_id=body.organization_id,
         role=role,
     )
-    response.set_cookie(SESSION_COOKIE_NAME, token, httponly=True, samesite="lax")
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
+    )
     return {
         "access_token": token,
         "user_id": str(user.id),

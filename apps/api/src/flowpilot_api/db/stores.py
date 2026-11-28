@@ -55,8 +55,11 @@ class SqlAlchemyExecutionStore:
                 )
                 await session.commit()
 
-    async def get_version(self, version_id: UUID) -> WorkflowVersion | None:
+    async def get_version(
+        self, version_id: UUID, organization_id: UUID
+    ) -> WorkflowVersion | None:
         async with self._session_factory() as session:
+            await set_tenant_rls_context(session, organization_id)
             row = await session.get(WorkflowVersionModel, version_id)
             if row is None:
                 return None
@@ -173,8 +176,9 @@ class SqlAlchemyExecutionStore:
 
             await session.commit()
 
-    async def get_run(self, run_id: UUID) -> WorkflowRun | None:
+    async def get_run(self, run_id: UUID, organization_id: UUID) -> WorkflowRun | None:
         async with self._session_factory() as session:
+            await set_tenant_rls_context(session, organization_id)
             row = await session.get(WorkflowRunModel, run_id)
             if row is None:
                 return None

@@ -10,6 +10,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import math
+import os
+import resource
+import signal
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from flowpilot import (
     BaseNode,
+    ConfigurationError,
     ExecutionContext,
     NodeConfigModel,
     NodeMetadata,
@@ -135,10 +140,52 @@ sys.stdout.write(json.dumps({"output": _out, "stdout": _buf.getvalue()}))
 
 
 class SubprocessCodeSandbox:
-    """Executes AST-validated user code in an isolated, env-stripped Python subprocess."""
+    """Runs AST-restricted code with process resource limits for tests and trusted deployments.
+
+    This subprocess is not an OS security boundary: production nodes must delegate through an
+    externally isolated ``python_sandbox`` service.
+    """
 
     def __init__(self, limits: SandboxLimits | None = None) -> None:
         self._limits = limits or SandboxLimits()
+
+    def _apply_resource_limits(self) -> None:
+        """Apply POSIX rlimits before user code starts running."""
+        cpu_seconds = max(1, math.ceil(self._limits.timeout_seconds))
+        memory_bytes = self._limits.memory_mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+        resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (self._limits.max_output_bytes,) * 2)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))
+        if hasattr(resource, "RLIMIT_NPROC"):
+            resource.setrlimit(
+                resource.RLIMIT_NPROC,
+                (self._limits.pids_limit, self._limits.pids_limit),
+            )
+
+    @staticmethod
+    async def _read_limited(stream: asyncio.StreamReader, limit: int) -> bytes:
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := await stream.read(4096):
+            size += len(chunk)
+            if size > limit:
+                raise SecurityPolicyError(
+                    f"Code sandbox output exceeded {limit} bytes.",
+                    code="SANDBOX_OUTPUT_TOO_LARGE",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        await proc.wait()
 
     async def execute(self, code: str, input_data: dict[str, Any]) -> SandboxExecutionResult:
         validate_user_code_ast(code)
@@ -160,18 +207,37 @@ class SubprocessCodeSandbox:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=tmpdir,
                 env={},  # Strip all host environment secrets
+                start_new_session=True,
+                preexec_fn=self._apply_resource_limits,
             )
+            if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+                await self._kill_process_group(proc)
+                raise RuntimeError("Sandbox process pipes were not created.")
+            stdout_task = asyncio.create_task(
+                self._read_limited(proc.stdout, self._limits.max_output_bytes)
+            )
+            stderr_task = asyncio.create_task(self._read_limited(proc.stderr, 4096))
             try:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+                proc.stdin.close()
                 stdout_raw, stderr_raw = await asyncio.wait_for(
-                    proc.communicate(stdin_bytes),
+                    asyncio.gather(stdout_task, stderr_task),
                     timeout=self._limits.timeout_seconds,
                 )
             except TimeoutError as exc:
-                proc.kill()
-                await proc.wait()
+                await self._kill_process_group(proc)
+                stdout_task.cancel()
+                stderr_task.cancel()
                 raise NodeTimeoutError(
                     f"Code sandbox timed out after {self._limits.timeout_seconds}s."
                 ) from exc
+            except BaseException:
+                await self._kill_process_group(proc)
+                stdout_task.cancel()
+                stderr_task.cancel()
+                raise
+            await proc.wait()
 
             duration_ms = max(0, int((asyncio.get_running_loop().time() - t0) * 1000))
 
@@ -180,12 +246,6 @@ class SubprocessCodeSandbox:
                 raise NonRetryableNodeError(
                     f"Code sandbox execution failed: {err_text}",
                     code="SANDBOX_RUNTIME_ERROR",
-                )
-
-            if len(stdout_raw) > self._limits.max_output_bytes:
-                raise SecurityPolicyError(
-                    f"Code sandbox output exceeded {self._limits.max_output_bytes} bytes.",
-                    code="SANDBOX_OUTPUT_TOO_LARGE",
                 )
 
             parsed = json.loads(stdout_raw.decode("utf-8"))
@@ -262,9 +322,11 @@ class PythonSandboxNode(BaseNode[PythonSandboxConfig, Any]):
     config_model: ClassVar[type[PythonSandboxConfig]] = PythonSandboxConfig
 
     async def execute(self, config: PythonSandboxConfig, ctx: ExecutionContext) -> NodeResult:
-        sandbox = SubprocessCodeSandbox(
-            limits=SandboxLimits(timeout_seconds=config.timeout_seconds)
-        )
+        sandbox = ctx.services.get("python_sandbox")
+        if sandbox is None:
+            raise ConfigurationError(
+                "Python code execution requires an externally isolated 'python_sandbox' service."
+            )
         res = await sandbox.execute(config.code, config.input_data)
         ctx.record_usage("code_execution_ms", float(res.duration_ms), unit="ms")
         return NodeResult(

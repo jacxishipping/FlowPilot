@@ -44,8 +44,8 @@ async def test_code_sandbox_executes_safe_code_and_blocks_escapes() -> None:
     with pytest.raises(SecurityPolicyError, match="open"):
         validate_user_code_ast("result = open('/etc/passwd').read()")
 
-    # Safe deterministic code executes in an env-stripped isolated subprocess
-    harness = NodeTestHarness()
+    # Inject a local test implementation explicitly; production must use an OS-isolated service.
+    harness = NodeTestHarness(services={"python_sandbox": SubprocessCodeSandbox()})
     res = await harness.run(
         PythonSandboxNode(),
         {

@@ -53,6 +53,7 @@ import {
   fetchNodeCatalog,
   fetchRunEventsSse,
   fetchWorkflowJsonSchema,
+  currentSessionApi,
   generateApprovalActionLinksApi,
   generateWorkflowDraftApi,
   listApprovalsInboxApi,
@@ -155,6 +156,32 @@ function WorkflowEditorInner() {
     } else {
       document.documentElement.dataset.theme = "light";
     }
+  }, []);
+
+  // Restore an HttpOnly-cookie session after reload without persisting bearer tokens in JS.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const current = await currentSessionApi();
+        const projects = await listProjectsApi("");
+        const project = projects[0];
+        if (!active || !project) return;
+        setSession({
+          organization_id: current.organization_id,
+          workspace_id: project.workspace_id,
+          project_id: project.id,
+          api_key: "",
+        });
+        setSavedWorkflows(await listWorkflowsApi(""));
+        setCredentials(await listCredentialsApi(""));
+      } catch {
+        // An unauthenticated first visit is expected; sign-in or dev bootstrap can establish one.
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const toggleTheme = () => {
@@ -382,10 +409,11 @@ function WorkflowEditorInner() {
     if (session) return session;
     const slug = `studio-${Date.now().toString(36)}`;
     const sess = await bootstrapDevTenant(slug);
-    setSession(sess);
-    const creds = await listCredentialsApi(sess.api_key);
+    const cookieSession = { ...sess, api_key: "" };
+    setSession(cookieSession);
+    const creds = await listCredentialsApi("");
     setCredentials(creds);
-    return sess;
+    return cookieSession;
   }, [session]);
 
   const ensureConnectedWorkflow = useCallback(async (): Promise<{
@@ -455,7 +483,7 @@ function WorkflowEditorInner() {
         organization_id: reg.organization_id,
         workspace_id: reg.workspace_id,
         project_id: reg.project_id,
-        api_key: reg.access_token,
+        api_key: "",
       });
       setAuthModalOpen(false);
       setStatusBanner(`Signed in as ${reg.email} (${reg.role})`);
@@ -470,15 +498,15 @@ function WorkflowEditorInner() {
     setAuthLoading(true);
     try {
       const res = await loginAccountApi({ email, password });
-      const projects = await listProjectsApi(res.access_token);
+      const projects = await listProjectsApi("");
       const firstProj = projects[0];
       setSession({
         organization_id: res.organization_id,
         workspace_id: firstProj?.workspace_id ?? "",
         project_id: firstProj?.id ?? "",
-        api_key: res.access_token,
+        api_key: "",
       });
-      const wfs = await listWorkflowsApi(res.access_token);
+      const wfs = await listWorkflowsApi("");
       setSavedWorkflows(wfs);
       setAuthModalOpen(false);
       setStatusBanner(`Signed in as ${res.email} (${res.role})`);
@@ -569,7 +597,10 @@ function WorkflowEditorInner() {
         pinnedOutputs,
       );
       setActiveRun(forked);
-      const events = await fetchRunEventsSse(session.api_key, forked.id);
+      setRunEvents([]);
+      const events = await fetchRunEventsSse(session.api_key, forked.id, (event) => {
+        setRunEvents((current) => [...current, event]);
+      });
       setRunEvents(events);
       setStatusBanner(`Time-travel replayed from '${startNodeId}' -> ${forked.status}`);
     } catch (err) {
@@ -614,7 +645,10 @@ function WorkflowEditorInner() {
       const parsedInput = JSON.parse(triggerInputJson) as Record<string, unknown>;
       const run = await startWorkflowRunApi(sess.api_key, wf.id, parsedInput);
       setActiveRun(run);
-      const events = await fetchRunEventsSse(sess.api_key, run.id);
+      setRunEvents([]);
+      const events = await fetchRunEventsSse(sess.api_key, run.id, (event) => {
+        setRunEvents((current) => [...current, event]);
+      });
       setRunEvents(events);
       setActiveTab("runs");
       setStatusBanner(`Run ${run.id.slice(0, 8)} -> ${run.status}`);
@@ -628,7 +662,10 @@ function WorkflowEditorInner() {
     try {
       const resumed = await submitApprovalDecisionApi(session.api_key, approvalId, approved, comment);
       setActiveRun(resumed);
-      const events = await fetchRunEventsSse(session.api_key, resumed.id);
+      setRunEvents([]);
+      const events = await fetchRunEventsSse(session.api_key, resumed.id, (event) => {
+        setRunEvents((current) => [...current, event]);
+      });
       setRunEvents(events);
       setStatusBanner(`Approval ${approved ? "approved" : "rejected"} -> Run ${resumed.status}`);
     } catch (err) {

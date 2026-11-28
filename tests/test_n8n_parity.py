@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -107,7 +108,20 @@ async def test_core_logic_data_graphql_and_js_sandbox_nodes() -> None:
     )
     assert gql.result.output["data"]["viewer"]["login"] == "alice"
 
-    js = await harness.run(
+    class _JavaScriptSandbox:
+        async def execute(
+            self,
+            *,
+            code: str,
+            input_data: dict[str, Any],
+            timeout_seconds: float,
+        ) -> dict[str, object]:
+            assert code == "console.log('hi'); return { doubled: input.x * 2 };"
+            assert timeout_seconds == 5.0
+            return {"result": {"doubled": input_data["x"] * 2}, "logs": ["hi"]}
+
+    js_harness = NodeTestHarness(services={"javascript_sandbox": _JavaScriptSandbox()})
+    js = await js_harness.run(
         JavaScriptCodeNode(),
         config={
             "code": "console.log('hi'); return { doubled: input.x * 2 };",

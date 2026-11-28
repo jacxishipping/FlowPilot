@@ -105,7 +105,7 @@ class WorkflowExecutionEngine:
         input_payload: dict[str, Any],
         depth: int,
     ) -> dict[str, Any]:
-        version = await self._store.get_version(workflow_version_id)
+        version = await self._store.get_version(workflow_version_id, organization_id)
         if version is None or version.organization_id != organization_id:
             raise WorkflowExecutionError(
                 f"Sub-workflow version '{workflow_version_id}' not found for org "
@@ -139,7 +139,7 @@ class WorkflowExecutionEngine:
         err_ver_id = version.definition.settings.error_workflow_version_id
         if err_ver_id is None or failed_run.trigger_type == "error_workflow":
             return None
-        err_version = await self._store.get_version(err_ver_id)
+        err_version = await self._store.get_version(err_ver_id, failed_run.organization_id)
         if err_version is None or err_version.organization_id != failed_run.organization_id:
             return None
         return await self.start_run(
@@ -271,7 +271,7 @@ class WorkflowExecutionEngine:
             raise WorkflowExecutionError(
                 "Tenant isolation violation: cannot replay workflow version of another org."
             )
-        source_run = await self._store.get_run(source_run_id)
+        source_run = await self._store.get_run(source_run_id, organization_id)
         if source_run is None or source_run.organization_id != organization_id:
             raise WorkflowExecutionError(f"Source run '{source_run_id}' not found.")
 
@@ -400,7 +400,7 @@ class WorkflowExecutionEngine:
         comment: str = "",
     ) -> WorkflowRun:
         """Deliver a human approval decision signal and resume a paused run."""
-        run = await self._store.get_run(run_id)
+        run = await self._store.get_run(run_id, organization_id)
         if run is None:
             raise WorkflowExecutionError(f"Workflow run '{run_id}' not found.")
         if run.organization_id != organization_id:
@@ -446,7 +446,7 @@ class WorkflowExecutionEngine:
         )
         await self._emit(run, EventType.RUN_RESUMED, node_id=approval.node_id)
 
-        version = await self._store.get_version(run.workflow_version_id)
+        version = await self._store.get_version(run.workflow_version_id, organization_id)
         if version is None:
             raise WorkflowExecutionError(
                 f"Pinned workflow version '{run.workflow_version_id}' not found."
@@ -461,7 +461,7 @@ class WorkflowExecutionEngine:
         reason: str = "Canceled by user",
     ) -> WorkflowRun:
         """Cancel a queued, running, or paused workflow run."""
-        run = await self._store.get_run(run_id)
+        run = await self._store.get_run(run_id, organization_id)
         if run is None:
             raise WorkflowExecutionError(f"Workflow run '{run_id}' not found.")
         if run.organization_id != organization_id:

@@ -20,12 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from flowpilot_agents import deterministic_embed
 from flowpilot_api.auth import (
-    SESSION_COOKIE_NAME,
     TenantContext,
     create_session_token,
     get_db_session,
     get_tenant_context,
     require_permission,
+    set_session_cookie,
 )
 from flowpilot_api.db.models import (
     AuditLogModel,
@@ -514,7 +514,12 @@ async def sso_ldap_login(
         organization_id=body.organization_id,
         role=role,
     )
-    response.set_cookie(SESSION_COOKIE_NAME, token, httponly=True, samesite="lax")
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
+    )
     return {
         "access_token": token,
         "user_id": str(user.id),

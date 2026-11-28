@@ -39,8 +39,9 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://flowpilot:flowpilot@localhost:5432/flowpilot
-      FLOWPILOT_TEST_POSTGRES_URL: postgresql+asyncpg://flowpilot:flowpilot@localhost:5432/flowpilot
+      FLOWPILOT_DATABASE_URL: postgresql+asyncpg://flowpilot_app:ci-flowpilot-app@localhost:5432/flowpilot
+      FLOWPILOT_TEST_POSTGRES_URL: postgresql+asyncpg://flowpilot_app:ci-flowpilot-app@localhost:5432/flowpilot
+      FLOWPILOT_POSTGRES_ADMIN_URL: postgresql+asyncpg://flowpilot:flowpilot@localhost:5432/flowpilot
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -48,6 +49,33 @@ jobs:
           python-version: "3.12"
       - name: Sync workspace
         run: uv sync
+      - name: Provision least-privilege application role
+        run: |
+          uv run python - <<'PY'
+          import asyncio
+          import os
+          from sqlalchemy import text
+          from sqlalchemy.ext.asyncio import create_async_engine
+
+          async def main():
+              engine = create_async_engine(os.environ["FLOWPILOT_POSTGRES_ADMIN_URL"])
+              async with engine.begin() as conn:
+                  await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
+                  await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "vector"'))
+                  await conn.execute(text(
+                      "CREATE ROLE flowpilot_app LOGIN NOBYPASSRLS "
+                      "PASSWORD 'ci-flowpilot-app'"
+                  ))
+                  await conn.execute(text(
+                      "GRANT CONNECT, CREATE ON DATABASE flowpilot TO flowpilot_app"
+                  ))
+                  await conn.execute(text(
+                      "GRANT USAGE, CREATE ON SCHEMA public TO flowpilot_app"
+                  ))
+              await engine.dispose()
+
+          asyncio.run(main())
+          PY
       - name: Apply Alembic migrations (pgvector + FORCE RLS)
         run: uv run alembic upgrade head
       - name: Run live PostgreSQL RLS & pgvector test

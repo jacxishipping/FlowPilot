@@ -47,6 +47,7 @@ async function apiFetch<T>(
 
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...rest,
+    credentials: "include",
     headers: reqHeaders,
   });
 
@@ -159,27 +160,53 @@ export async function startWorkflowRunApi(
 export async function fetchRunEventsSse(
   apiKey: string,
   runId: string,
+  onEvent?: (event: ExecutionEvent) => void,
 ): Promise<ExecutionEvent[]> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/runs/${runId}/events`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
+  const eventsUrl = new URL(`${API_BASE_URL}/api/v1/runs/${runId}/events`);
+  eventsUrl.searchParams.set("follow", "true");
+  const res = await fetch(eventsUrl, {
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    credentials: "include",
   });
   if (!res.ok) {
     throw new ApiError(`Failed to load SSE events (${res.status})`, res.status);
   }
-  const text = await res.text();
   const events: ExecutionEvent[] = [];
-  for (const frame of text.split("\n\n")) {
+  const consumeFrame = (frame: string) => {
     const dataLine = frame
-      .split("\n")
+      .split(/\r?\n/)
       .find((line) => line.startsWith("data: "));
     if (dataLine) {
       try {
-        events.push(JSON.parse(dataLine.slice(6)) as ExecutionEvent);
+        const event = JSON.parse(dataLine.slice(6)) as ExecutionEvent;
+        events.push(event);
+        onEvent?.(event);
       } catch {
         // ignore malformed frame
       }
     }
+  };
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const text = await res.text();
+    for (const frame of text.split(/\r?\n\r?\n/)) consumeFrame(frame);
+    return events;
   }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    let match: RegExpMatchArray | null;
+    while ((match = buffer.match(/\r?\n\r?\n/)) !== null && match.index !== undefined) {
+      consumeFrame(buffer.slice(0, match.index));
+      buffer = buffer.slice(match.index + match[0].length);
+    }
+    if (done) break;
+  }
+  if (buffer.trim()) consumeFrame(buffer);
   return events;
 }
 
@@ -243,6 +270,15 @@ export async function loginAccountApi(payload: {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export async function currentSessionApi(): Promise<{
+  actor: string;
+  user_id: string | null;
+  organization_id: string;
+  role: string | null;
+}> {
+  return apiFetch("/api/v1/auth/me");
 }
 
 export async function listWorkflowsApi(apiKey: string): Promise<WorkflowRecord[]> {

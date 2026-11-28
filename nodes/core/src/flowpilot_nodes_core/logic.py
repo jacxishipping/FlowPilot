@@ -3,9 +3,6 @@ GraphQL, Sandboxed JavaScript, Chat Trigger, Error Trigger, Data Table, and Know
 
 from __future__ import annotations
 
-import asyncio
-import json
-import shutil
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Literal
@@ -24,7 +21,6 @@ from flowpilot import (
     NodeResult,
     NonRetryableNodeError,
     RetryableNodeError,
-    SecurityPolicyError,
 )
 from flowpilot_schema import NodeKind, RiskLevel, SideEffectPolicy, WorkerPool
 
@@ -344,44 +340,11 @@ class JavaScriptCodeConfig(NodeConfigModel):
     timeout_seconds: float = Field(default=5.0, ge=0.5, le=30.0)
 
 
-_JS_SANDBOX_HARNESS = r"""
-const vm = require('vm');
-let raw = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', chunk => { raw += chunk; });
-process.stdin.on('end', () => {
-  try {
-    const req = JSON.parse(raw);
-    const logs = [];
-    const sandbox = Object.create(null);
-    sandbox.input = req.input;
-    sandbox.JSON = JSON;
-    sandbox.Math = Math;
-    sandbox.Date = Date;
-    sandbox.Array = Array;
-    sandbox.Object = Object;
-    sandbox.String = String;
-    sandbox.Number = Number;
-    sandbox.Boolean = Boolean;
-    sandbox.RegExp = RegExp;
-    sandbox.console = { log: (...a) => logs.push(a.map(String).join(' ')) };
-    const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
-    const wrapped = `(function(input) {\n${req.code}\n})(input)`;
-    const result = vm.runInContext(wrapped, ctx, { timeout: req.timeout_ms });
-    const out = { ok: true, result: result === undefined ? null : result, logs };
-    process.stdout.write(JSON.stringify(out));
-  } catch (err) {
-    process.stdout.write(JSON.stringify({ ok: false, error: String(err && err.message || err) }));
-  }
-});
-"""
-
-
 class JavaScriptCodeNode(BaseNode[JavaScriptCodeConfig, Any]):
     metadata: ClassVar[NodeMetadata] = NodeMetadata(
         type="core.js_code",
         name="JavaScript Code",
-        description="Runs sandboxed JavaScript (node:vm without fs/net/env) with strict timeout.",
+        description="Runs JavaScript through an operator-provided isolated execution service.",
         category="data",
         kind=NodeKind.ACTION,
         worker_pool=WorkerPool.CODE,
@@ -392,43 +355,20 @@ class JavaScriptCodeNode(BaseNode[JavaScriptCodeConfig, Any]):
     config_model: ClassVar[type[JavaScriptCodeConfig]] = JavaScriptCodeConfig
 
     async def execute(self, config: JavaScriptCodeConfig, ctx: ExecutionContext) -> NodeResult:
-        node_bin = shutil.which("node")
-        if not node_bin:
-            raise ConfigurationError("Node.js runtime not found on worker PATH for core.js_code.")
-        proc = await asyncio.create_subprocess_exec(
-            node_bin,
-            "-e",
-            _JS_SANDBOX_HARNESS,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        sandbox = ctx.services.get("javascript_sandbox")
+        if sandbox is None:
+            raise ConfigurationError(
+                "JavaScript code execution requires an externally isolated "
+                "'javascript_sandbox' service."
+            )
+        result = await sandbox.execute(
+            code=config.code,
+            input_data=config.input_data,
+            timeout_seconds=config.timeout_seconds,
         )
-        req_bytes = json.dumps(
-            {
-                "code": config.code,
-                "input": config.input_data,
-                "timeout_ms": int(config.timeout_seconds * 1000),
-            }
-        ).encode("utf-8")
-        try:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(req_bytes),
-                timeout=config.timeout_seconds + 1.0,
-            )
-        except TimeoutError as exc:
-            proc.kill()
-            raise SecurityPolicyError(
-                f"JavaScript sandbox exceeded {config.timeout_seconds}s timeout.",
-                code="JS_SANDBOX_TIMEOUT",
-            ) from exc
-
-        parsed = json.loads(stdout.decode("utf-8") or '{"ok":false,"error":"empty output"}')
-        if not parsed.get("ok"):
-            raise NonRetryableNodeError(
-                f"JavaScript execution failed: {parsed.get('error')}",
-                code="JS_EXECUTION_ERROR",
-            )
-        return NodeResult(output={"result": parsed.get("result"), "logs": parsed.get("logs", [])})
+        if not isinstance(result, dict):
+            raise ConfigurationError("The JavaScript sandbox service must return a JSON object.")
+        return NodeResult(output=result)
 
 
 # 9. Chat Trigger
@@ -582,7 +522,6 @@ EXTENDED_CORE_NODES: tuple[type[BaseNode[Any, Any]], ...] = (
     SortNode,
     AggregateNode,
     GraphQLRequestNode,
-    JavaScriptCodeNode,
     ChatTriggerNode,
     ErrorTriggerNode,
     DataTableNode,

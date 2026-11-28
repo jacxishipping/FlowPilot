@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,11 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from flowpilot_api.ai_generator import generate_workflow_draft_async
 from flowpilot_api.auth import (
     TenantContext,
+    create_session_token,
     generate_api_key,
     get_db_session,
     get_tenant_context,
     hash_password,
     require_permission,
+    set_session_cookie,
 )
 from flowpilot_api.db.models import (
     ApiKeyModel,
@@ -36,6 +38,7 @@ from flowpilot_api.db.models import (
     WorkflowVersionModel,
     WorkspaceModel,
 )
+from flowpilot_api.db.session import set_tenant_rls_context
 from flowpilot_api.schemas import (
     ApprovalDecisionRequest,
     BootstrapRequest,
@@ -65,11 +68,10 @@ from flowpilot_engine import (
     WorkflowExecutionError,
     format_sse,
 )
+from flowpilot_policy import Role
 from flowpilot_schema import (
-    PayloadRef,
     RunStatus,
     WorkflowDefinition,
-    WorkflowRun,
     WorkflowVersion,
     export_workflow_json_schema,
 )
@@ -138,6 +140,8 @@ async def get_workflow_schema() -> dict[str, object]:
 )
 async def bootstrap_tenant(
     body: BootstrapRequest,
+    request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_db_session),
 ) -> BootstrapResponse:
     """Create initial user, organization, workspace, project, and scoped API key."""
@@ -160,6 +164,8 @@ async def bootstrap_tenant(
     org = OrganizationModel(name=body.organization_name, slug=body.organization_slug)
     session.add_all([user, org])
     await session.flush()
+
+    await set_tenant_rls_context(session, org.id, user_id=user.id)
 
     member = OrganizationMemberModel(organization_id=org.id, user_id=user.id, role="owner")
     workspace = WorkspaceModel(organization_id=org.id, name=body.workspace_name)
@@ -189,6 +195,21 @@ async def bootstrap_tenant(
         resource_id=str(org.id),
     )
     await session.commit()
+
+    token = create_session_token(
+        secret=request.app.state.settings.session_secret,
+        user_id=user.id,
+        email=user.email,
+        organization_id=org.id,
+        role=Role.OWNER,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+    )
+    set_session_cookie(
+        response,
+        token,
+        ttl_seconds=request.app.state.settings.session_ttl_seconds,
+        secure=request.app.state.settings.environment.lower() == "production",
+    )
 
     return BootstrapResponse(
         user_id=user.id,
@@ -652,24 +673,13 @@ async def start_workflow_run(
     )
 
     if request.app.state.settings.execution_mode == "temporal":
-        run = WorkflowRun(
-            organization_id=tenant.organization_id,
-            workflow_id=version.workflow_id,
-            workflow_version_id=version.id,
-            status=RunStatus.QUEUED,
-            trigger_type=body.trigger_type,
-            input_ref=PayloadRef(inline=body.trigger_input),
-            idempotency_key=idempotency_key,
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Temporal execution is not ready for production workflows. "
+                "Set FLOWPILOT_EXECUTION_MODE=local to run workflows."
+            ),
         )
-        t_wf_id, t_run_id = await request.app.state.temporal_dispatch.start_workflow_run(
-            run_id=run.id,
-            version=version,
-            trigger_input=body.trigger_input,
-        )
-        run.temporal_workflow_id = t_wf_id
-        run.temporal_run_id = t_run_id
-        await request.app.state.execution_store.save_run(run)
-        return run.model_dump(mode="json")
 
     engine: WorkflowExecutionEngine = request.app.state.engine
     try:
@@ -769,7 +779,7 @@ async def stream_run_events(
         if not follow:
             return
 
-        latest = await store.get_run(run_id)
+        latest = await store.get_run(run_id, tenant.organization_id)
         if latest is None or latest.status.is_terminal:
             return
 
@@ -837,7 +847,7 @@ async def retry_run(
         changelog=ver_row.changelog,
     )
     engine: WorkflowExecutionEngine = request.app.state.engine
-    old_run = await engine.store.get_run(run_id)
+    old_run = await engine.store.get_run(run_id, tenant.organization_id)
     trigger_input = await engine.payloads.unpack(old_run.input_ref) if old_run else {}
     new_run = await engine.start_run(
         version,

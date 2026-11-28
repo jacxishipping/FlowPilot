@@ -84,7 +84,8 @@ async def test_api_v1_end_to_end_multi_tenant_approvals_credentials_sse_and_ai(
             assert "x-request-id" in health.headers
 
             catalog = (await client.get("/api/v1/nodes/catalog")).json()
-            assert len(catalog["nodes"]) == 49
+            # Code and browser execution nodes are omitted until isolated services are configured.
+            assert len(catalog["nodes"]) == 46
 
             wf_schema = (await client.get("/api/v1/schemas/workflow")).json()
             assert wf_schema["title"] == "WorkflowDefinition"

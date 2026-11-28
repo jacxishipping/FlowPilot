@@ -30,11 +30,23 @@ async def init_schema(engine: AsyncEngine) -> None:
         await conn.run_sync(Base.metadata.create_all)
 
 
-async def set_tenant_rls_context(session: AsyncSession, organization_id: UUID) -> None:
-    """Bind PostgreSQL session variable 'app.current_org_id' for Row-Level Security."""
+async def set_tenant_rls_context(
+    session: AsyncSession,
+    organization_id: UUID | None,
+    *,
+    user_id: UUID | None = None,
+    api_key_hash: str | None = None,
+) -> None:
+    """Bind authenticated tenant lookup values for fail-closed PostgreSQL RLS policies."""
     bind = session.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
-        await session.execute(
-            text("SELECT set_config('app.current_org_id', :org_id, true)"),
-            {"org_id": str(organization_id)},
-        )
+        settings = {
+            "app.current_org_id": str(organization_id) if organization_id else "",
+            "app.current_user_id": str(user_id) if user_id else "",
+            "app.current_api_key_hash": api_key_hash or "",
+        }
+        for name, value in settings.items():
+            await session.execute(
+                text("SELECT set_config(:setting_name, :setting_value, true)"),
+                {"setting_name": name, "setting_value": value},
+            )

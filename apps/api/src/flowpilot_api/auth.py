@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -88,6 +88,19 @@ def create_session_token(
     return f"{header}.{payload}.{_b64url_encode(sig)}"
 
 
+def set_session_cookie(response: Response, token: str, *, ttl_seconds: int, secure: bool) -> None:
+    """Set the browser session as an HttpOnly, SameSite cookie."""
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        max_age=ttl_seconds,
+        path="/",
+    )
+
+
 def verify_session_token(token: str, *, secret: str) -> dict[str, Any] | None:
     """Verify HS256 JWT signature and expiration; return claims dict or None."""
     parts = token.split(".")
@@ -159,6 +172,7 @@ async def get_tenant_context(
     # 1. Scoped API key path
     if raw_token.startswith(API_KEY_PREFIX):
         key_hash = hash_api_key(raw_token)
+        await set_tenant_rls_context(session, None, api_key_hash=key_hash)
         stmt = select(ApiKeyModel).where(
             ApiKeyModel.key_hash == key_hash,
             ApiKeyModel.revoked.is_(False),
@@ -169,7 +183,11 @@ async def get_tenant_context(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked API key.",
             )
-        await set_tenant_rls_context(session, row.organization_id)
+        await set_tenant_rls_context(
+            session,
+            row.organization_id,
+            api_key_hash=key_hash,
+        )
         return TenantContext(
             organization_id=row.organization_id,
             actor=f"api_key:{row.key_prefix}",
@@ -196,7 +214,7 @@ async def get_tenant_context(
             detail="Malformed session claims.",
         ) from exc
 
-    await set_tenant_rls_context(session, org_id)
+    await set_tenant_rls_context(session, org_id, user_id=user_id)
     return TenantContext(
         organization_id=org_id,
         actor=str(claims.get("email", user_id)),

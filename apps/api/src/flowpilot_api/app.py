@@ -61,7 +61,12 @@ from flowpilot_engine import (
     WorkflowExecutionEngine,
 )
 from flowpilot_nodes_connectors import CONNECTORS_PACKAGE_MANIFEST, register_connector_nodes
-from flowpilot_nodes_core import CORE_PACKAGE_MANIFEST, ModelProvider, create_default_registry
+from flowpilot_nodes_core import (
+    CORE_PACKAGE_MANIFEST,
+    JavaScriptCodeNode,
+    ModelProvider,
+    create_default_registry,
+)
 from flowpilot_nodes_database import DATABASE_PACKAGE_MANIFEST, register_database_nodes
 from flowpilot_nodes_email import EMAIL_PACKAGE_MANIFEST, register_email_nodes
 from flowpilot_nodes_slack import SLACK_PACKAGE_MANIFEST, register_slack_nodes
@@ -70,15 +75,20 @@ from flowpilot_worker_browser import BrowserAutomationNode
 from flowpilot_worker_code import PythonSandboxNode
 
 
-def build_full_node_registry() -> NodeRegistry:
-    """Create a NodeRegistry populated with all 49 first-party FlowPilot nodes."""
+def build_full_node_registry(*, services: dict[str, Any] | None = None) -> NodeRegistry:
+    """Build the safe default catalog, enabling isolated nodes only with operator services."""
     reg = create_default_registry()
     register_email_nodes(reg)
     register_slack_nodes(reg)
     register_database_nodes(reg)
     register_connector_nodes(reg)
-    reg.register(PythonSandboxNode)
-    reg.register(BrowserAutomationNode)
+    configured_services = services or {}
+    if "python_sandbox" in configured_services:
+        reg.register(PythonSandboxNode)
+    if "javascript_sandbox" in configured_services:
+        reg.register(JavaScriptCodeNode)
+    if "browser_driver" in configured_services:
+        reg.register(BrowserAutomationNode)
     return reg
 
 
@@ -126,7 +136,7 @@ def create_app(
         )
     )
 
-    node_registry = registry or build_full_node_registry()
+    node_registry = registry or build_full_node_registry(services=services)
     db_engine, session_factory = create_engine_and_sessionmaker(cfg.database_url)
     cipher = EnvelopeCipher(
         LocalMasterKeyProvider(active_key_id=cfg.active_key_id, master_secret=cfg.master_key)

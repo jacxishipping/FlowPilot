@@ -410,8 +410,8 @@ async def test_human_approval_pause_resume_and_tenant_enforcement() -> None:
     assert approval.decision == ApprovalDecision.PENDING
     assert approval.payload == {"amount": 5000}
 
-    # Cross-tenant approval decision must be rejected
-    with pytest.raises(WorkflowExecutionError, match="Tenant isolation"):
+    # Cross-tenant lookups are tenant-scoped and intentionally indistinguishable from missing IDs.
+    with pytest.raises(WorkflowExecutionError, match="not found"):
         await engine.submit_approval_decision(
             paused_run.id,
             approval_id,
