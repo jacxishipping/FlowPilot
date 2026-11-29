@@ -77,6 +77,10 @@ class ExecutionContext:
         if secret and secret not in self._known_secrets:
             self._known_secrets.append(secret)
 
+    def has_credential(self, slot: str) -> bool:
+        """Return whether a credential binding exists for an optional node slot."""
+        return slot in self._credential_bindings
+
     async def get_credential(self, slot: str) -> ResolvedCredential:
         """Resolve an encrypted tenant credential bound to the given node slot."""
         if slot not in self._credential_bindings:

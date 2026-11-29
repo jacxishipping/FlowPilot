@@ -6,8 +6,8 @@ Multi-tenant workflow automation and autonomous AI agent platform built around *
 
 | Layer | Location | Highlights |
 |---|---|---|
-| **Core Contracts & Engine** | `packages/workflow-schema`, `packages/expression-engine`, `packages/node-sdk`, `packages/workflow-validator`, `packages/execution-engine`, `nodes/core`, `nodes/connectors` | Canonical JSON graph schema, restricted deterministic expression evaluator, typed Python Node SDK with SSRF-safe HTTP client & Ed25519 package signing, pre-publish DAG/policy validator, durable graph execution engine with Time-Travel Replay, Workflow Evals, reusable Sub-Workflows, synchronous Webhook Responses, and **25 first-party nodes** (14 core + Email, Slack, SQL, GitHub, Linear, Notion, Google Sheets, Stripe, HubSpot, Python Sandbox, Browser) |
-| **Agent Runtime & MCP Bridge** | `packages/agent-runtime`, `packages/policy-engine`, `packages/observability` | Bounded AI agents with OpenAI/Anthropic/Gemini providers, `AgentToolGateway`, outbound & inbound JSON-RPC 2.0 **MCP Bridge**, pre-LLM PII scrubbing, prompt-injection detection, JSON output schema enforcement, `pgvector` semantic memory, RBAC, and OpenTelemetry/Prometheus telemetry |
+| **Core Contracts & Engine** | `packages/workflow-schema`, `packages/expression-engine`, `packages/node-sdk`, `packages/workflow-validator`, `packages/execution-engine`, `nodes/core`, `nodes/connectors` | Canonical JSON graph schema, restricted deterministic expression evaluator, typed Python Node SDK with allowlisted plugin entry points, SSRF-safe HTTP client & Ed25519 package signing, pre-publish DAG/policy validator, durable graph execution engine with Time-Travel Replay, Workflow Evals, reusable Sub-Workflows, synchronous Webhook Responses, and **27 first-party nodes** |
+| **Agent Runtime & MCP Bridge** | `packages/agent-runtime`, `packages/policy-engine`, `packages/observability` | Bounded AI agents with OpenAI/Anthropic/Gemini providers, `AgentToolGateway`, outbound & inbound JSON-RPC 2.0 MCP bridges, generic workflow nodes for discovering and calling remote MCP tools, pre-LLM PII scrubbing, prompt-injection detection, JSON output schema enforcement, `pgvector` semantic memory, RBAC, and OpenTelemetry/Prometheus telemetry |
 | **Credential Manager** | `packages/credential-manager` | Tenant-bound AES-256-GCM envelope encryption (per-record DEK + pluggable AWS/GCP/Vault/Local KMS KEK + Tenant CMK + key rotation) |
 | **FastAPI Backend & Migrations** | `apps/api`, `migrations/` | Tenant-scoped SQLAlchemy schema with PostgreSQL `FORCE ROW LEVEL SECURITY` + `pgvector`, project-scoped environment promotion, saved workflow evaluation suites and version history, timezone-aware schedules with misfire controls, durable in-app alerts for failures, latency, and usage, version diff & rollback, approvals, templates, SSO (OIDC/SAML), SCIM 2.0, and SIEM audit export |
 | **Flow-as-Code CLI** | `apps/cli` | `flowpilot` GitOps CLI (`validate`, `test`, `diff`, `pull`, `publish`) for versioning canonical workflow JSON in Git |
@@ -69,6 +69,30 @@ credentials for the API and workers; Compose configures MinIO by default. The St
 queues. Nodes use their registry-assigned pool when **Automatic** is selected. Enable Python and
 browser nodes in the API catalog with `FLOWPILOT_ENABLE_PYTHON_NODES=true` and
 `FLOWPILOT_ENABLE_BROWSER_NODES=true`; their worker services are included in Compose.
+
+### Community Nodes and MCP Servers
+
+FlowPilot supports custom Python node packages through the `flowpilot-node-sdk`. A plugin package
+publishes a Python entry point and registers typed `BaseNode` classes:
+
+```toml
+[project.entry-points."flowpilot.nodes"]
+my_company_nodes = "my_company_flowpilot:register_nodes"
+```
+
+The entry point callback receives a `NodeRegistry` and registers its node classes. Add the plugin
+package to the API and workflow-worker environments, then explicitly enable its entry-point name
+in both processes with `FLOWPILOT_NODE_PLUGIN_ALLOWLIST='["my_company_nodes"]'` and restart them.
+The plugin's node metadata and JSON Schemas then appear in the Studio catalog and execute on the
+worker pool selected by each node. Plugins run as installed Python code, so only enable packages
+that your deployment trusts.
+
+For remote integrations, use **MCP: List Tools** to discover a server's tools and **MCP: Call Tool**
+to invoke any discovered tool by name. Both nodes use the normal outbound URL protections and can
+reference an encrypted `http_auth` credential; configure the node's allowed domains for the MCP
+host. Tool calls are marked high-risk and irreversible, so the workflow can require approval before
+running them. Private-network MCP servers require `FLOWPILOT_ALLOW_PRIVATE_NETWORKS=true` in
+development; production configuration rejects that setting.
 
 The Studio **Tests, Releases & Operations** panel manages saved test suites, runs them against
 specific immutable versions, and keeps pass-rate history for version comparisons. Suite cases execute

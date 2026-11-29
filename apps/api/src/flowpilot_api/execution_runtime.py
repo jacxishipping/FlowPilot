@@ -50,7 +50,11 @@ from flowpilot_worker_browser import BrowserAutomationNode
 from flowpilot_worker_code import PythonSandboxNode
 
 
-def build_full_node_registry(*, services: dict[str, Any] | None = None) -> NodeRegistry:
+def build_full_node_registry(
+    *,
+    services: dict[str, Any] | None = None,
+    plugin_allowlist: tuple[str, ...] | list[str] = (),
+) -> NodeRegistry:
     """Build the same built-in registry for API and worker execution processes."""
     reg = create_default_registry()
     register_email_nodes(reg)
@@ -64,6 +68,7 @@ def build_full_node_registry(*, services: dict[str, Any] | None = None) -> NodeR
         reg.register(JavaScriptCodeNode)
     if "browser_driver" in configured_services:
         reg.register(BrowserAutomationNode)
+    reg.load_entry_points(allowlist=plugin_allowlist)
     return reg
 
 
@@ -119,7 +124,10 @@ def build_execution_runtime(
         cfg.execution_mode == "temporal" or "browser_driver" in registry_services
     ):
         registry_services.setdefault("browser_driver", None)
-    node_registry = registry or build_full_node_registry(services=registry_services)
+    node_registry = registry or build_full_node_registry(
+        services=registry_services,
+        plugin_allowlist=cfg.node_plugin_allowlist,
+    )
     db_engine, session_factory = create_engine_and_sessionmaker(cfg.database_url)
     cipher = EnvelopeCipher(
         LocalMasterKeyProvider(active_key_id=cfg.active_key_id, master_secret=cfg.master_key)

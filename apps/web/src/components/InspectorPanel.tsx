@@ -887,11 +887,13 @@ function NodeConfigEditor({
                 }}
               >
                 <option value="">-- None --</option>
-                {credentials.map((c) => (
+                {credentials
+                  .filter((credential) => credential.credential_type === req.credential_type)
+                  .map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name} ({c.credential_type})
                   </option>
-                ))}
+                  ))}
               </select>
             </div>
           ))}

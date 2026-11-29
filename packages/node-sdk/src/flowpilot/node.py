@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
+from importlib.metadata import entry_points
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -86,6 +88,39 @@ class NodeRegistry:
 
     def list_types(self) -> list[str]:
         return sorted(self._nodes.keys())
+
+    def load_entry_points(
+        self,
+        *,
+        allowlist: Iterable[str] = (),
+        group: str = "flowpilot.nodes",
+    ) -> list[str]:
+        """Load explicitly enabled third-party node packages from Python entry points.
+
+        An entry point may expose one ``BaseNode`` subclass or a function accepting this
+        registry and registering one or more node classes. Packages are imported only when
+        their entry-point name is present in ``allowlist``.
+        """
+        enabled = set(allowlist)
+        if not enabled:
+            return []
+
+        loaded: list[str] = []
+        for entry_point in entry_points().select(group=group):
+            if entry_point.name not in enabled:
+                continue
+            plugin = entry_point.load()
+            if isinstance(plugin, type) and issubclass(plugin, BaseNode):
+                self.register(plugin)
+            elif callable(plugin):
+                plugin(self)
+            else:
+                raise TypeError(
+                    f"Node plugin entry point '{entry_point.name}' must expose a "
+                    "BaseNode class or registry callback."
+                )
+            loaded.append(entry_point.name)
+        return loaded
 
     def export_catalog(self) -> list[dict[str, Any]]:
         """Export metadata and JSON Schemas for the editor library and AI workflow generator."""

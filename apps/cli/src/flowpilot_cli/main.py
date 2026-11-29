@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from flowpilot_api.app import build_full_node_registry
+from flowpilot_api.config import Settings
 from flowpilot_engine import WorkflowExecutionEngine
 from flowpilot_schema import WorkflowDefinition, WorkflowVersion
 from flowpilot_validator import WorkflowValidator
@@ -50,9 +51,15 @@ def _load_definition(path: Path) -> WorkflowDefinition:
     return WorkflowDefinition.model_validate(raw)
 
 
+def _node_registry() -> Any:
+    """Build the CLI catalog with the same explicitly enabled plugins as the API."""
+    settings = Settings()
+    return build_full_node_registry(plugin_allowlist=settings.node_plugin_allowlist)
+
+
 def cmd_validate(file_path: Path) -> int:
     definition = _load_definition(file_path)
-    validator = WorkflowValidator(build_full_node_registry())
+    validator = WorkflowValidator(_node_registry())
     result = validator.validate(definition)
     print(json.dumps(result.model_dump(mode="json"), indent=2))
     return 0 if result.is_valid else 1
@@ -62,7 +69,7 @@ def cmd_test(file_path: Path, trigger_input_json: str) -> int:
     definition = _load_definition(file_path)
     trigger_input = json.loads(trigger_input_json)
     version = WorkflowVersion.from_definition(definition, version_number=1)
-    engine = WorkflowExecutionEngine(registry=build_full_node_registry())
+    engine = WorkflowExecutionEngine(registry=_node_registry())
     run = asyncio.run(engine.start_run(version, trigger_input=trigger_input))
     print(json.dumps(run.model_dump(mode="json"), indent=2))
     return 0 if run.status.value in {"SUCCEEDED", "WAITING_APPROVAL"} else 1

@@ -49,9 +49,13 @@ from flowpilot_nodes_core import ModelProvider
 from flowpilot_observability import MetricsRegistry, OtlpConfig, configure_otlp_tracing
 
 
-def build_full_node_registry(*, services: dict[str, Any] | None = None) -> NodeRegistry:
+def build_full_node_registry(
+    *,
+    services: dict[str, Any] | None = None,
+    plugin_allowlist: tuple[str, ...] | list[str] = (),
+) -> NodeRegistry:
     """Compatibility export for CLI and other callers of the canonical registry builder."""
-    return _build_full_node_registry(services=services)
+    return _build_full_node_registry(services=services, plugin_allowlist=plugin_allowlist)
 
 
 def create_app(

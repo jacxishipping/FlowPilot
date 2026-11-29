@@ -56,6 +56,7 @@ from flowpilot_nodes_core.logic import (
     SwitchConfig,
     SwitchNode,
 )
+from flowpilot_nodes_core.mcp import McpListToolsNode, McpToolCallNode
 from flowpilot_nodes_core.subworkflow import (
     MAX_SUBWORKFLOW_DEPTH,
     SubWorkflowConfig,
@@ -86,6 +87,8 @@ CORE_NODES: tuple[type[BaseNode[Any, Any]], ...] = (
     BoundedAgentNode,
     SubWorkflowNode,
     WebhookResponseNode,
+    McpListToolsNode,
+    McpToolCallNode,
     *EXTENDED_CORE_NODES,
 )
 
@@ -156,6 +159,8 @@ __all__ = [
     "LoopNode",
     "ManualTriggerConfig",
     "ManualTriggerNode",
+    "McpListToolsNode",
+    "McpToolCallNode",
     "MergeConfig",
     "MergeNode",
     "ModelCompletion",

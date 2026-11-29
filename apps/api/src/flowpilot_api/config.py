@@ -6,7 +6,7 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     allow_private_networks: bool = False
     enable_python_nodes: bool = False
     enable_browser_nodes: bool = False
+    node_plugin_allowlist: list[str] = Field(default_factory=list)
     auto_create_tables: bool = False
 
     def cors_origin_list(self) -> list[str]:
