@@ -102,8 +102,9 @@ export function NodeLibrary({ catalog, open = true, onClose, onAddNode }: NodeLi
               {category}
             </div>
             {items.map((entry) => (
-              <div
+              <button
                 key={entry.metadata.type}
+                type="button"
                 className="node-palette-card"
                 draggable
                 onDragStart={(ev) => {
@@ -113,43 +114,16 @@ export function NodeLibrary({ catalog, open = true, onClose, onAddNode }: NodeLi
                 onClick={() => onAddNode(entry)}
                 title="Drag onto canvas or click to add"
               >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 6,
-                  }}
-                >
-                  <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text-primary)" }}>
+                <span className="node-palette-name-row">
+                  <span className="node-palette-name">
                     {entry.metadata.name}
                   </span>
-                  <Plus size={13} color="var(--text-muted)" />
-                </div>
-                <div
-                  style={{
-                    fontSize: 10.5,
-                    color: "var(--text-muted)",
-                    fontFamily: "var(--font-mono), monospace",
-                    marginTop: 1,
-                  }}
-                >
-                  {entry.metadata.type}
-                </div>
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    color: "var(--text-secondary)",
-                    marginTop: 3,
-                    display: "-webkit-box",
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: "vertical",
-                    overflow: "hidden",
-                  }}
-                >
+                  <Plus size={13} className="node-palette-add" aria-hidden="true" />
+                </span>
+                <span className="node-palette-description">
                   {entry.metadata.description}
-                </div>
-              </div>
+                </span>
+              </button>
             ))}
           </div>
         ))}

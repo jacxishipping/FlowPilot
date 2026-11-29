@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from flowpilot import CredentialError, ResolvedCredential, SecretValue
@@ -14,6 +15,8 @@ from flowpilot_api.db.models import (
     CredentialModel,
     ExecutionEventModel,
     NodeExecutionModel,
+    OperationalAlertModel,
+    OperationalAlertRuleModel,
     UsageRecordModel,
     WorkflowRunModel,
     WorkflowVersionModel,
@@ -27,6 +30,13 @@ from flowpilot_schema import (
     WorkflowRun,
     WorkflowVersion,
 )
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Normalize SQLite's naive DateTime values and aware event timestamps."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 class SqlAlchemyExecutionStore:
@@ -296,10 +306,120 @@ class SqlAlchemyEventSink:
                     timestamp=persisted_event.timestamp,
                 )
             )
+            if run_row is not None:
+                await self._create_operational_alerts(session, persisted_event, run_row)
             await session.commit()
         if self._event_bus is not None:
             await self._event_bus.publish(persisted_event)
         return persisted_event
+
+    @staticmethod
+    async def _create_operational_alerts(
+        session: AsyncSession,
+        event: ExecutionEvent,
+        run_row: WorkflowRunModel,
+    ) -> None:
+        """Evaluate enabled tenant alert rules as durable events are committed."""
+        terminal_events = {
+            EventType.RUN_SUCCEEDED,
+            EventType.RUN_FAILED,
+            EventType.RUN_TIMED_OUT,
+            EventType.RUN_CANCELED,
+        }
+        if event.event_type not in terminal_events | {EventType.USAGE_RECORDED}:
+            return
+
+        rules = (
+            await session.execute(
+                select(OperationalAlertRuleModel)
+                .where(
+                    OperationalAlertRuleModel.organization_id == event.organization_id,
+                    OperationalAlertRuleModel.enabled.is_(True),
+                    or_(
+                        OperationalAlertRuleModel.workflow_id.is_(None),
+                        OperationalAlertRuleModel.workflow_id == run_row.workflow_id,
+                    ),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+
+        for rule in rules:
+            message: str | None = None
+            severity = "warning"
+            details: dict[str, Any] = {"event_type": event.event_type.value}
+            if rule.alert_type == "run_failed" and event.event_type in {
+                EventType.RUN_FAILED,
+                EventType.RUN_TIMED_OUT,
+            }:
+                severity = "error"
+                message = f"Workflow run {event.event_type.value.removeprefix('run.')}"
+            elif (
+                rule.alert_type == "slow_run"
+                and event.event_type in terminal_events
+                and rule.threshold is not None
+                and run_row.started_at is not None
+            ):
+                finished_at = _as_utc(run_row.finished_at or event.timestamp)
+                started_at = _as_utc(run_row.started_at)
+                duration_ms = max(
+                    0, int((finished_at - started_at).total_seconds() * 1000)
+                )
+                details["duration_ms"] = duration_ms
+                if duration_ms >= rule.threshold:
+                    message = f"Workflow run took {duration_ms} ms (limit {int(rule.threshold)} ms)"
+            elif (
+                rule.alert_type == "usage_threshold"
+                and event.event_type == EventType.USAGE_RECORDED
+                and rule.threshold is not None
+                and rule.metric == event.payload.get("metric")
+            ):
+                now = _as_utc(event.timestamp)
+                last_triggered_at = rule.last_triggered_at
+                if last_triggered_at is not None:
+                    last_triggered_at = _as_utc(last_triggered_at)
+                    if now - last_triggered_at < timedelta(minutes=rule.window_minutes):
+                        continue
+                cutoff = now - timedelta(minutes=rule.window_minutes)
+                usage_stmt = (
+                    select(func.coalesce(func.sum(UsageRecordModel.quantity), 0.0))
+                    .join(WorkflowRunModel, WorkflowRunModel.id == UsageRecordModel.run_id)
+                    .where(
+                        UsageRecordModel.organization_id == event.organization_id,
+                        UsageRecordModel.metric == rule.metric,
+                        UsageRecordModel.recorded_at >= cutoff,
+                    )
+                )
+                if rule.workflow_id is not None:
+                    usage_stmt = usage_stmt.where(WorkflowRunModel.workflow_id == rule.workflow_id)
+                observed = float(await session.scalar(usage_stmt) or 0.0)
+                observed += float(event.payload.get("quantity", 0.0))
+                details.update(
+                    metric=rule.metric,
+                    observed=observed,
+                    threshold=rule.threshold,
+                    window_minutes=rule.window_minutes,
+                )
+                if observed >= rule.threshold:
+                    rule.last_triggered_at = now
+                    message = (
+                        f"{rule.metric} reached {observed:g} in the last "
+                        f"{rule.window_minutes} minutes"
+                    )
+            if message is not None:
+                rule.last_triggered_at = _as_utc(event.timestamp)
+                session.add(
+                    OperationalAlertModel(
+                        organization_id=event.organization_id,
+                        rule_id=rule.id,
+                        workflow_id=run_row.workflow_id,
+                        run_id=event.run_id,
+                        severity=severity,
+                        message=message,
+                        details=details,
+                        created_at=_as_utc(event.timestamp),
+                    )
+                )
 
     async def list_events(
         self,

@@ -29,6 +29,7 @@ from flowpilot_engine.interpreter import GraphInterpreter
 from flowpilot_engine.retry import evaluate_retry
 from flowpilot_engine.state import transition_node_status, transition_run_status
 from flowpilot_engine.store import ExecutionStore, InMemoryExecutionStore, PayloadManager
+from flowpilot_engine.temporal_adapter import ActivityOutcome, ActivityTask
 from flowpilot_expressions import (
     ExpressionError,
     evaluate_expression,
@@ -45,8 +46,10 @@ from flowpilot_schema import (
     NodeDefinition,
     NodeExecution,
     NodeStatus,
+    RiskLevel,
     RunStatus,
     UsageRecord,
+    WorkerPool,
     WorkflowGraph,
     WorkflowRun,
     WorkflowVersion,
@@ -165,6 +168,10 @@ class WorkflowExecutionEngine:
     @property
     def payloads(self) -> PayloadManager:
         return self._payloads
+
+    def set_service(self, name: str, service: Any) -> None:
+        """Register an execution service before workflows are run."""
+        self._services[name] = service
 
     async def start_run(
         self,
@@ -961,10 +968,24 @@ class WorkflowExecutionEngine:
 
             t0 = time.monotonic()
             try:
-                raw_result = await asyncio.wait_for(
-                    node_instance.execute(typed_config, ctx),
-                    timeout=timeout_seconds,
-                )
+                dispatcher = self._services.get("node_activity_dispatcher")
+                if node_cls.metadata.type == "core.subworkflow":
+                    # Sub-workflows execute through the coordinator's pinned-version runner.
+                    dispatcher = None
+                if dispatcher is None:
+                    raw_result = await asyncio.wait_for(
+                        node_instance.execute(typed_config, ctx),
+                        timeout=timeout_seconds,
+                    )
+                else:
+                    raw_result = await self._execute_dispatched_node(
+                        dispatcher=dispatcher,
+                        run=run,
+                        node=node,
+                        node_execution=nexec,
+                        idempotency_key=idempotency_key,
+                        timeout_ms=node.policy.timeout_ms,
+                    )
             except ApprovalRequiredError as approval_sig:
                 # Emit buffered logs before pausing
                 await self._flush_ctx_telemetry(run, node.id, ctx, duration_ms=0)
@@ -1056,6 +1077,110 @@ class WorkflowExecutionEngine:
                 payload={"duration_ms": elapsed_ms, "branch": normalized.branch},
             )
             return None
+
+    async def _execute_dispatched_node(
+        self,
+        *,
+        dispatcher: Any,
+        run: WorkflowRun,
+        node: NodeDefinition,
+        node_execution: NodeExecution,
+        idempotency_key: str | None,
+        timeout_ms: int,
+    ) -> NodeResult:
+        """Dispatch node work to its isolated worker pool and merge compact telemetry."""
+        if node_execution.input_ref is None:
+            raise ConfigurationError(f"Node '{node.id}' has no resolved input payload.")
+        dispatch = getattr(dispatcher, "dispatch_activity", None)
+        if dispatch is None:
+            raise ConfigurationError(
+                "Configured node_activity_dispatcher has no dispatch_activity()."
+            )
+
+        outcome = ActivityOutcome.model_validate(
+            await dispatch(
+                ActivityTask(
+                    run_id=run.id,
+                    organization_id=run.organization_id,
+                    workflow_id=run.workflow_id,
+                    workflow_version_id=run.workflow_version_id,
+                    node_id=node.id,
+                    node_type=node.type,
+                    worker_pool=node_execution.worker_pool or WorkerPool.WORKFLOW,
+                    attempt=node_execution.attempt,
+                    idempotency_key=idempotency_key,
+                    resolved_config_ref=node_execution.input_ref,
+                    trigger_payload_ref=run.input_ref,
+                    credential_bindings=node.credentials,
+                    allowed_domains=node.policy.allowed_domains,
+                    timeout_ms=timeout_ms,
+                )
+            )
+        )
+
+        for log in outcome.logs:
+            await self._emit(
+                run,
+                EventType.LOG,
+                node_id=node.id,
+                payload={
+                    "level": str(log.get("level", "INFO")),
+                    "message": str(log.get("message", "")),
+                    "fields": log.get("fields", {}),
+                },
+            )
+        for raw_record in outcome.usage_records:
+            record = UsageRecord.model_validate(raw_record)
+            run.usage_records.append(record)
+            await self._emit(
+                run,
+                EventType.USAGE_RECORDED,
+                node_id=node.id,
+                payload={
+                    "metric": record.metric,
+                    "quantity": record.quantity,
+                    "unit": record.unit,
+                },
+            )
+
+        if outcome.approval_required is not None:
+            approval = outcome.approval_required
+            try:
+                risk_level = RiskLevel(str(approval.get("risk_level", RiskLevel.HIGH.value)))
+            except ValueError:
+                risk_level = RiskLevel.HIGH
+            raise ApprovalRequiredError(
+                title=str(approval.get("title", f"Approval required for node '{node.id}'")),
+                description=str(approval.get("description", "")),
+                risk_level=risk_level,
+                payload=approval.get("payload", {}),
+            )
+        if not outcome.succeeded:
+            error = outcome.error
+            if error is None:
+                raise FlowPilotNodeError(
+                    f"Worker pool returned no result for node '{node.id}'.",
+                    code="WORKER_ACTIVITY_FAILED",
+                    retryable=True,
+                )
+            if error.code == "NODE_TIMEOUT":
+                raise NodeTimeoutError(error.message, details=error.details)
+            raise FlowPilotNodeError(
+                error.message,
+                code=error.code,
+                retryable=error.retryable,
+                details=error.details,
+            )
+        if outcome.output_ref is None:
+            raise FlowPilotNodeError(
+                f"Worker pool returned no output for node '{node.id}'.",
+                code="WORKER_OUTPUT_MISSING",
+                retryable=True,
+            )
+        return NodeResult(
+            output=await self._payloads.unpack(outcome.output_ref),
+            branch=outcome.branch_taken,
+        )
 
     async def _execute_loop_node(
         self,

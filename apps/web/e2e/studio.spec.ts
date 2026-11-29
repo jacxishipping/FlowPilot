@@ -12,16 +12,19 @@ test.describe("FlowPilot Visual Studio E2E", () => {
     await expect(page.getByText("Finance Approval Gate")).toBeVisible();
 
     // Templates Gallery
+    await page.getByRole("button", { name: "More actions" }).click();
     await page.getByRole("button", { name: /Templates/i }).click();
     await expect(page.getByText("Curated Workflow Templates Gallery")).toBeVisible();
     await page.getByRole("button", { name: /Clone to Canvas/i }).first().click();
 
     // Approval Inbox Modal
+    await page.getByRole("button", { name: "More actions" }).click();
     await page.getByRole("button", { name: /Inbox/i }).click();
     await expect(page.getByText(/Human Approvals Inbox/i)).toBeVisible();
     await page.locator(".modal-card button").first().click();
 
     // AI Draft Modal
+    await page.getByRole("button", { name: "More actions" }).click();
     await page.getByRole("button", { name: /AI Draft/i }).click();
     await expect(
       page.getByText("Generate Workflow Draft from Natural Language"),

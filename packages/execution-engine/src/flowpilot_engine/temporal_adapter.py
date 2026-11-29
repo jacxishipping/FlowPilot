@@ -33,7 +33,9 @@ class ActivityTask(BaseModel):
     attempt: int = Field(default=1, ge=1)
     idempotency_key: str | None = None
     resolved_config_ref: PayloadRef
+    trigger_payload_ref: PayloadRef | None = None
     credential_bindings: dict[str, UUID] = Field(default_factory=dict)
+    allowed_domains: list[str] = Field(default_factory=list)
     timeout_ms: int = Field(default=30_000, ge=100)
 
 
@@ -48,6 +50,8 @@ class ActivityOutcome(BaseModel):
     error: ErrorDetail | None = None
     approval_required: dict[str, Any] | None = None
     duration_ms: int = Field(default=0, ge=0)
+    logs: list[dict[str, Any]] = Field(default_factory=list)
+    usage_records: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ApprovalSignal(BaseModel):

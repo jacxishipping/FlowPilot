@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import timedelta
 from typing import Any
@@ -28,6 +29,7 @@ with workflow.unsafe.imports_passed_through():
     from flowpilot_api.config import Settings
     from flowpilot_api.db.stores import SqlAlchemyCredentialResolver
     from flowpilot_api.execution_runtime import build_execution_runtime
+    from flowpilot_api.temporal_dispatch import TemporalDispatchClient
     from flowpilot_engine import (
         ActivityOutcome,
         ActivityTask,
@@ -37,6 +39,8 @@ with workflow.unsafe.imports_passed_through():
         task_queue_for_pool,
     )
     from flowpilot_schema import ErrorDetail, RunStatus, WorkerPool
+    from flowpilot_worker_browser import PlaywrightBrowserDriver
+    from flowpilot_worker_code import SubprocessCodeSandbox
 
 logger = logging.getLogger("flowpilot.worker")
 
@@ -51,11 +55,13 @@ class NodeActivityExecutor:
         credential_resolver: SqlAlchemyCredentialResolver,
         payload_manager: PayloadManager | None = None,
         allow_private_networks: bool = False,
+        services: Mapping[str, Any] | None = None,
     ) -> None:
         self._registry = registry
         self._credential_resolver = credential_resolver
         self._payloads = payload_manager or PayloadManager()
         self._allow_private_networks = allow_private_networks
+        self._services = dict(services or {})
 
     @activity.defn(name="flowpilot.execute_node")
     async def execute_node(self, task_json: dict[str, Any]) -> dict[str, Any]:
@@ -66,6 +72,11 @@ class NodeActivityExecutor:
 
         resolved_config_dict = await self._payloads.unpack(task.resolved_config_ref) or {}
         typed_config = node_cls.config_model.model_validate(resolved_config_dict)
+        trigger_payload = (
+            await self._payloads.unpack(task.trigger_payload_ref)
+            if task.trigger_payload_ref is not None
+            else {}
+        )
 
         ctx = ExecutionContext(
             run_id=task.run_id,
@@ -77,7 +88,12 @@ class NodeActivityExecutor:
             idempotency_key=task.idempotency_key,
             credential_bindings=task.credential_bindings,
             credential_resolver=self._credential_resolver,
-            http_client=ControlledHttpClient(allow_private_networks=self._allow_private_networks),
+            http_client=ControlledHttpClient(
+                allowed_domains=task.allowed_domains,
+                allow_private_networks=self._allow_private_networks,
+            ),
+            trigger_payload=trigger_payload if isinstance(trigger_payload, dict) else {},
+            services=self._services,
         )
 
         t0 = time.monotonic()
@@ -93,6 +109,8 @@ class NodeActivityExecutor:
                     "payload": sig.payload,
                 },
                 duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                logs=self._serialized_logs(ctx),
+                usage_records=[record.model_dump(mode="json") for record in ctx.usage_records],
             )
             return outcome.model_dump(mode="json")
         except FlowPilotNodeError as err:
@@ -106,6 +124,8 @@ class NodeActivityExecutor:
                     details=ctx.redact(err.details),
                 ),
                 duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+                logs=self._serialized_logs(ctx),
+                usage_records=[record.model_dump(mode="json") for record in ctx.usage_records],
             )
             return outcome.model_dump(mode="json")
 
@@ -127,7 +147,20 @@ class NodeActivityExecutor:
             output_ref=out_ref,
             branch_taken=normalized.branch,
             duration_ms=duration_ms,
+            logs=self._serialized_logs(ctx),
+            usage_records=[record.model_dump(mode="json") for record in ctx.usage_records],
         ).model_dump(mode="json")
+
+    @staticmethod
+    def _serialized_logs(ctx: ExecutionContext) -> list[dict[str, Any]]:
+        return [
+            {
+                "level": entry.level,
+                "message": entry.message,
+                "fields": entry.fields,
+            }
+            for entry in ctx.logs
+        ]
 
 
 @workflow.defn(name="FlowPilotDurableWorkflow")
@@ -295,12 +328,30 @@ async def run_worker(pool: WorkerPool | None = None) -> None:
     selected_pool = pool or WorkerPool(os.environ.get("FLOWPILOT_WORKER_POOL", "workflow"))
     queue = task_queue_for_pool(selected_pool)
 
-    runtime = build_execution_runtime(settings)
+    client = await Client.connect(
+        settings.temporal_address,
+        namespace=settings.temporal_namespace,
+    )
+    services: dict[str, Any] = {}
+    if selected_pool == WorkerPool.WORKFLOW:
+        services["node_activity_dispatcher"] = TemporalDispatchClient(
+            address=settings.temporal_address,
+            namespace=settings.temporal_namespace,
+            client=client,
+        )
+    elif selected_pool == WorkerPool.CODE:
+        services["python_sandbox"] = SubprocessCodeSandbox()
+        settings.enable_python_nodes = True
+    elif selected_pool == WorkerPool.BROWSER:
+        services["browser_driver"] = PlaywrightBrowserDriver()
+        settings.enable_browser_nodes = True
+    runtime = build_execution_runtime(settings, services=services)
     executor = NodeActivityExecutor(
         registry=runtime.registry,
         credential_resolver=runtime.credential_resolver,
         payload_manager=runtime.payload_manager,
         allow_private_networks=settings.allow_private_networks,
+        services=runtime.services,
     )
     run_activities = WorkflowRunActivities(runtime.engine)
 
@@ -310,11 +361,6 @@ async def run_worker(pool: WorkerPool | None = None) -> None:
         settings.temporal_namespace,
         queue,
     )
-    client = await Client.connect(
-        settings.temporal_address,
-        namespace=settings.temporal_namespace,
-    )
-
     workflows_list = [FlowPilotDurableWorkflow] if selected_pool == WorkerPool.WORKFLOW else []
     activities_list: list[Any] = [executor.execute_node]
     if selected_pool == WorkerPool.WORKFLOW:

@@ -41,6 +41,7 @@ from flowpilot_schema.graph import (
     WorkflowGraph,
     WorkflowSettings,
 )
+from flowpilot_schema.schedules import cron_matches, next_cron_run, validate_cron
 from flowpilot_schema.versioning import WorkflowVersion
 
 __all__ = [
@@ -76,6 +77,9 @@ __all__ = [
     "WorkflowVersion",
     "canonical_json",
     "compute_definition_hash",
+    "cron_matches",
     "export_graph_json_schema",
     "export_workflow_json_schema",
+    "next_cron_run",
+    "validate_cron",
 ]

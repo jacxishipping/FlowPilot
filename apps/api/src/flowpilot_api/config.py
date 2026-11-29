@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     cors_origin_regex: str | None = None
     allow_private_networks: bool = False
+    enable_python_nodes: bool = False
+    enable_browser_nodes: bool = False
     auto_create_tables: bool = False
 
     def cors_origin_list(self) -> list[str]:

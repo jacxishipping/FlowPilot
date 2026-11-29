@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
-from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.common import RetryPolicy as TemporalRetryPolicy
+from temporalio.exceptions import TemporalError, WorkflowAlreadyStartedError
 
-from flowpilot_engine import ApprovalSignal, task_queue_for_pool
-from flowpilot_schema import WorkerPool
+from flowpilot_engine import ActivityOutcome, ActivityTask, ApprovalSignal, task_queue_for_pool
+from flowpilot_schema import ErrorDetail, WorkerPool
 
 
 class TemporalDispatchClient:
@@ -53,6 +55,32 @@ class TemporalDispatchClient:
             handle = client.get_workflow_handle(wf_id)
         t_run_id = getattr(handle, "first_execution_run_id", None) or str(run_id)
         return wf_id, str(t_run_id)
+
+    async def dispatch_activity(self, task: ActivityTask) -> ActivityOutcome:
+        """Run one node activity on the queue declared by its worker pool."""
+        client = await self._get_client()
+        timeout = timedelta(milliseconds=task.timeout_ms)
+        try:
+            result = await client.execute_activity(
+                "flowpilot.execute_node",
+                task.model_dump(mode="json"),
+                task_queue=task_queue_for_pool(task.worker_pool),
+                start_to_close_timeout=timeout,
+                schedule_to_start_timeout=timedelta(seconds=30),
+                schedule_to_close_timeout=timeout + timedelta(seconds=30),
+                retry_policy=TemporalRetryPolicy(maximum_attempts=1),
+            )
+        except TemporalError as exc:
+            return ActivityOutcome(
+                succeeded=False,
+                error=ErrorDetail(
+                    code="WORKER_ACTIVITY_UNAVAILABLE",
+                    message=f"Node worker activity failed: {type(exc).__name__}",
+                    retryable=True,
+                    node_id=task.node_id,
+                ),
+            )
+        return ActivityOutcome.model_validate(result)
 
     async def signal_approval(
         self,

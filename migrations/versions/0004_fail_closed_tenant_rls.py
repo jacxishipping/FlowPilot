@@ -7,6 +7,7 @@ Revises: 0003_locks_mfa_roles
 from __future__ import annotations
 
 from alembic import op
+from sqlalchemy import inspect
 
 from flowpilot_api.db.models import TENANT_SCOPED_TABLES
 
@@ -21,7 +22,10 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
+    existing_tables = set(inspect(bind).get_table_names())
     for table_name in TENANT_SCOPED_TABLES:
+        if table_name not in existing_tables:
+            continue
         org_match = (
             "organization_id = "
             "NULLIF(current_setting('app.current_org_id', true), '')::uuid"

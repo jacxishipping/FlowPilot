@@ -28,6 +28,7 @@ from flowpilot_api.auth import (
 )
 from flowpilot_api.db.models import (
     AuditLogModel,
+    CredentialModel,
     EnvironmentModel,
     OrganizationMemberModel,
     OrganizationModel,
@@ -66,6 +67,51 @@ class PromoteWorkflowRequest(BaseModel):
     changelog: str = ""
 
 
+class EnvironmentCredentialMapRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    credential_map: dict[str, UUID] = Field(default_factory=dict)
+
+
+async def _validate_environment_credential_map(
+    session: AsyncSession,
+    *,
+    organization_id: UUID,
+    credential_map: dict[str, UUID],
+) -> dict[str, str]:
+    credential_ids: set[UUID] = set(credential_map.values())
+    try:
+        credential_ids.update(UUID(source_id) for source_id in credential_map)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Credential mapping source IDs must be UUIDs.",
+        ) from exc
+    credentials = (
+        await session.execute(
+            select(CredentialModel).where(
+                CredentialModel.organization_id == organization_id,
+                CredentialModel.id.in_(credential_ids),
+            )
+        )
+    ).scalars().all() if credential_ids else []
+    credential_by_id = {str(row.id): row for row in credentials}
+    for source_id, target_id in credential_map.items():
+        source = credential_by_id.get(source_id)
+        target = credential_by_id.get(str(target_id))
+        if source is None or target is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Credential mappings must reference credentials in this organization.",
+            )
+        if source.credential_type != target.credential_type:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Source and target credentials must have the same credential type.",
+            )
+    return {source_id: str(target_id) for source_id, target_id in credential_map.items()}
+
+
 @enterprise_router.get("/environments")
 async def list_environments(
     project_id: UUID | None = None,
@@ -84,6 +130,7 @@ async def list_environments(
             "project_id": str(r.project_id),
             "name": r.name,
             "variables": r.variables,
+            "credential_map": r.variables.get("_credential_map", {}),
         }
         for r in rows
     ]
@@ -100,8 +147,17 @@ async def create_environment(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
 
     env_vars = dict(body.variables)
+    if "_credential_map" in env_vars:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Use the credential_map field for credential remapping.",
+        )
     if body.credential_map:
-        env_vars["_credential_map"] = {k: str(v) for k, v in body.credential_map.items()}
+        env_vars["_credential_map"] = await _validate_environment_credential_map(
+            session,
+            organization_id=tenant.organization_id,
+            credential_map=body.credential_map,
+        )
 
     row = EnvironmentModel(
         organization_id=tenant.organization_id,
@@ -117,6 +173,41 @@ async def create_environment(
         "project_id": str(row.project_id),
         "name": row.name,
         "variables": row.variables,
+        "credential_map": row.variables.get("_credential_map", {}),
+    }
+
+
+@enterprise_router.patch("/environments/{environment_id}/credential-map")
+async def update_environment_credential_map(
+    environment_id: UUID,
+    body: EnvironmentCredentialMapRequest,
+    tenant: TenantContext = Depends(require_permission("workflows:publish")),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    row = (
+        await session.execute(
+            select(EnvironmentModel).where(
+                EnvironmentModel.id == environment_id,
+                EnvironmentModel.organization_id == tenant.organization_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Environment not found.")
+    variables = dict(row.variables)
+    variables["_credential_map"] = await _validate_environment_credential_map(
+        session,
+        organization_id=tenant.organization_id,
+        credential_map=body.credential_map,
+    )
+    row.variables = variables
+    await session.commit()
+    await session.refresh(row)
+    return {
+        "id": str(row.id),
+        "project_id": str(row.project_id),
+        "name": row.name,
+        "credential_map": row.variables.get("_credential_map", {}),
     }
 
 
@@ -133,7 +224,11 @@ async def promote_workflow_version(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found.")
 
     target_env = await session.get(EnvironmentModel, body.target_environment_id)
-    if target_env is None or target_env.organization_id != tenant.organization_id:
+    if (
+        target_env is None
+        or target_env.organization_id != tenant.organization_id
+        or target_env.project_id != wf_row.project_id
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target environment not found.",
@@ -154,7 +249,26 @@ async def promote_workflow_version(
             detail=f"Source version v{body.source_version_number} not found.",
         )
 
-    cred_map = target_env.variables.get("_credential_map", {})
+    raw_credential_map = target_env.variables.get("_credential_map", {})
+    if not isinstance(raw_credential_map, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="Target environment has an invalid credential mapping.",
+        )
+    try:
+        cred_map = await _validate_environment_credential_map(
+            session,
+            organization_id=tenant.organization_id,
+            credential_map={
+                str(source_id): UUID(str(target_id))
+                for source_id, target_id in raw_credential_map.items()
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Target environment has an invalid credential mapping.",
+        ) from exc
     promoted_def = WorkflowDefinition.model_validate(src_ver.definition_json).model_copy(deep=True)
     remapped_count = 0
     for node in promoted_def.graph.nodes:

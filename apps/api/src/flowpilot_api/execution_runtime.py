@@ -96,6 +96,7 @@ class ExecutionRuntime:
     memory_store: SqlAlchemyVectorMemoryStore
     data_table_service: Any
     knowledge_search_service: Any
+    services: dict[str, Any]
     engine: WorkflowExecutionEngine
 
 
@@ -109,7 +110,16 @@ def build_execution_runtime(
     agent_model_provider: ModelProvider | None = None,
 ) -> ExecutionRuntime:
     """Construct database-backed stores, node services, and the canonical engine."""
-    node_registry = registry or build_full_node_registry(services=services)
+    registry_services = dict(services or {})
+    if cfg.enable_python_nodes and (
+        cfg.execution_mode == "temporal" or "python_sandbox" in registry_services
+    ):
+        registry_services.setdefault("python_sandbox", None)
+    if cfg.enable_browser_nodes and (
+        cfg.execution_mode == "temporal" or "browser_driver" in registry_services
+    ):
+        registry_services.setdefault("browser_driver", None)
+    node_registry = registry or build_full_node_registry(services=registry_services)
     db_engine, session_factory = create_engine_and_sessionmaker(cfg.database_url)
     cipher = EnvelopeCipher(
         LocalMasterKeyProvider(active_key_id=cfg.active_key_id, master_secret=cfg.master_key)
@@ -165,6 +175,7 @@ def build_execution_runtime(
         memory_store=SqlAlchemyVectorMemoryStore(session_factory),
         data_table_service=data_table_service,
         knowledge_search_service=knowledge_search_service,
+        services=engine_services,
         engine=engine,
     )
 

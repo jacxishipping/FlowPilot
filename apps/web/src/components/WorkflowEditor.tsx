@@ -16,6 +16,7 @@ import {
 import {
   BarChart3,
   Bot,
+  CalendarClock,
   CheckSquare,
   Database,
   Download,
@@ -99,6 +100,7 @@ import { AuthModal } from "./AuthModal";
 import { FlowNode } from "./FlowNode";
 import { InspectorPanel, type InspectorTab } from "./InspectorPanel";
 import { NodeLibrary } from "./NodeLibrary";
+import { OperationsModal } from "./OperationsModal";
 import { TemplatesModal } from "./TemplatesModal";
 import { VersionHistoryModal, type VersionSummary } from "./VersionHistoryModal";
 import { type HubTab, WorkspaceHubModal } from "./WorkspaceHubModal";
@@ -124,6 +126,7 @@ function WorkflowEditorInner() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [versionModalOpen, setVersionModalOpen] = useState(false);
+  const [operationsModalOpen, setOperationsModalOpen] = useState(false);
   const [versions, setVersions] = useState<VersionSummary[]>([]);
   const [diffResult, setDiffResult] = useState<WorkflowDiffResult | null>(null);
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
@@ -838,63 +841,21 @@ function WorkflowEditorInner() {
             onChange={(e) => setWorkflowName(e.target.value)}
           />
 
-          <span className="pill tablet-up">
+          <span className="workflow-state tablet-up">
             {workflowRecord ? `r${workflowRecord.revision}` : "draft"}
           </span>
           {publishedVersion !== null && (
-            <span className="pill pill-success tablet-up">v{publishedVersion}</span>
+            <span className="workflow-state workflow-state-published tablet-up">
+              v{publishedVersion}
+            </span>
           )}
         </div>
 
         <div className="topbar-group">
-          <button
-            type="button"
-            className="btn btn-ghost tablet-up"
-            onClick={handleOpenTemplates}
-            title="Templates Gallery"
-          >
-            <LayoutTemplate size={14} /> Templates
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost tablet-up"
-            onClick={handleOpenInbox}
-            title="Approvals Inbox"
-          >
-            <Inbox size={14} /> Inbox
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost tablet-up"
-            onClick={() => setAiModalOpen(true)}
-            title="Generate workflow draft with AI"
-          >
-            <Sparkles size={14} color="var(--brand-accent)" /> AI Draft
-          </button>
-
-          <span className="topbar-divider desktop-only" />
-
-          <button
-            type="button"
-            className="btn btn-ghost desktop-only"
-            onClick={handleValidate}
-            title="Validate graph & policies"
-          >
-            <CheckSquare size={14} /> Validate
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost desktop-only"
-            onClick={handleSave}
-            title="Save draft"
-          >
-            <Save size={14} /> Save
-          </button>
-
           <button type="button" className="btn btn-primary" onClick={handlePublish}>
             <Rocket size={13} /> <span className="btn-label-hide-xs">Publish</span>
           </button>
-          <button type="button" className="btn btn-success" onClick={handleRun}>
+          <button type="button" className="btn" onClick={handleRun}>
             <Play size={13} /> <span className="btn-label-hide-xs">Run</span>
           </button>
 
@@ -1042,6 +1003,29 @@ function WorkflowEditorInner() {
                   }}
                 >
                   <BarChart3 size={14} /> Insights &amp; Hub
+                </button>
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={async () => {
+                    setMoreMenuOpen(false);
+                    try {
+                      const { sess, wf } = await ensureConnectedWorkflow();
+                      setSession(sess);
+                      setWorkflowRecord(wf);
+                      const workflowVersions = await listWorkflowVersionsApi(sess.api_key, wf.id);
+                      setVersions(workflowVersions);
+                      setPublishedVersion(
+                        workflowVersions.find((version) => version.id === wf.active_version_id)
+                          ?.version_number ?? null,
+                      );
+                      setOperationsModalOpen(true);
+                    } catch (err) {
+                      setStatusBanner(`Operations unavailable: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                  }}
+                >
+                  <CalendarClock size={14} /> Tests, Releases &amp; Operations
                 </button>
                 <button
                   type="button"
@@ -1252,7 +1236,7 @@ function WorkflowEditorInner() {
             />
             <span>
               {statusBanner}
-              {lockOwner ? ` · lock:${lockOwner.slice(0, 14)}` : ""}
+              {lockOwner ? " · edit lock active" : ""}
             </span>
           </div>
         </main>
@@ -1412,6 +1396,22 @@ function WorkflowEditorInner() {
           const updatedCatalog = await fetchNodeCatalog();
           if (updatedCatalog.length > 0) setCatalog(updatedCatalog);
         }}
+      />
+
+      <OperationsModal
+        open={operationsModalOpen}
+        apiKey={session?.api_key ?? null}
+        workflowId={workflowRecord?.id ?? ""}
+        projectId={session?.project_id ?? workflowRecord?.project_id ?? ""}
+        versions={versions}
+        activeVersionNumber={publishedVersion ?? versions.find((version) => version.id === workflowRecord?.active_version_id)?.version_number ?? null}
+        onPromotedVersion={async (versionNumber) => {
+          if (!session || !workflowRecord) return;
+          const list = await listWorkflowVersionsApi(session.api_key, workflowRecord.id);
+          setVersions(list);
+          setPublishedVersion(versionNumber);
+        }}
+        onClose={() => setOperationsModalOpen(false)}
       />
 
       <AiAssistantModal

@@ -68,7 +68,318 @@ async function apiFetch<T>(
     throw new ApiError(errMsg, res.status, payload);
   }
 
+  if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
+}
+
+export interface EvalCaseInput {
+  name: string;
+  trigger_input?: Record<string, unknown>;
+  expected_status?: string;
+  assertions?: string[];
+  max_duration_ms?: number | null;
+  max_cost_usd?: number | null;
+  max_tokens?: number | null;
+}
+
+export interface EvalSuiteRecord {
+  id: string;
+  workflow_id: string;
+  name: string;
+  cases: EvalCaseInput[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EvalSuiteRunRecord {
+  id: string;
+  workflow_version_id: string;
+  passed: boolean;
+  result: {
+    workflow_version_id: string;
+    passed: boolean;
+    total_cases: number;
+    passed_cases: number;
+    pass_rate: number;
+    case_results: Array<{
+      name: string;
+      passed: boolean;
+      run_id: string;
+      actual_status: string;
+      duration_ms: number;
+      total_tokens: number;
+      total_cost_usd: number;
+      failures: string[];
+    }>;
+  };
+  created_at: string;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  workflow_id: string;
+  cron: string;
+  timezone: string;
+  misfire_policy: "skip" | "latest";
+  enabled: boolean;
+  next_run_at: string | null;
+  created_at: string;
+}
+
+export interface OperationalAlertRule {
+  id: string;
+  name: string;
+  workflow_id: string | null;
+  alert_type: "run_failed" | "slow_run" | "usage_threshold";
+  threshold: number | null;
+  metric: string | null;
+  window_minutes: number;
+  enabled: boolean;
+  last_triggered_at: string | null;
+  created_at: string;
+}
+
+export interface OperationalAlert {
+  id: string;
+  rule_id: string | null;
+  workflow_id: string | null;
+  run_id: string | null;
+  severity: string;
+  message: string;
+  details: Record<string, unknown>;
+  created_at: string;
+  read_at: string | null;
+}
+
+export interface EnvironmentRecord {
+  id: string;
+  project_id: string;
+  name: string;
+  credential_map?: Record<string, string>;
+}
+
+export interface WorkflowCredentialBinding {
+  credential_id: string;
+  node_id: string;
+  slot: string;
+}
+
+export async function listEvalSuitesApi(
+  apiKey: string,
+  workflowId: string,
+): Promise<EvalSuiteRecord[]> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/eval-suites`, { apiKey });
+}
+
+export async function createEvalSuiteApi(
+  apiKey: string,
+  workflowId: string,
+  payload: { name: string; cases: EvalCaseInput[] },
+): Promise<EvalSuiteRecord> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/eval-suites`, {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateEvalSuiteApi(
+  apiKey: string,
+  workflowId: string,
+  suiteId: string,
+  payload: { name?: string; cases?: EvalCaseInput[] },
+): Promise<EvalSuiteRecord> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/eval-suites/${suiteId}`, {
+    method: "PATCH",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteEvalSuiteApi(
+  apiKey: string,
+  workflowId: string,
+  suiteId: string,
+): Promise<void> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/eval-suites/${suiteId}`, {
+    method: "DELETE",
+    apiKey,
+  });
+}
+
+export async function runEvalSuiteApi(
+  apiKey: string,
+  workflowId: string,
+  suiteId: string,
+  workflowVersionId: string,
+): Promise<EvalSuiteRunRecord["result"] & { id: string; created_at: string }> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/eval-suites/${suiteId}/run`, {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify({ workflow_version_id: workflowVersionId }),
+  });
+}
+
+export async function listEvalSuiteRunsApi(
+  apiKey: string,
+  workflowId: string,
+  suiteId: string,
+): Promise<EvalSuiteRunRecord[]> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/eval-suites/${suiteId}/runs`, { apiKey });
+}
+
+export async function listEnvironmentsApi(
+  apiKey: string,
+  projectId: string,
+): Promise<EnvironmentRecord[]> {
+  return apiFetch(`/api/v1/environments?project_id=${encodeURIComponent(projectId)}`, { apiKey });
+}
+
+export async function createEnvironmentApi(
+  apiKey: string,
+  projectId: string,
+  name: string,
+): Promise<EnvironmentRecord> {
+  return apiFetch("/api/v1/environments", {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify({ project_id: projectId, name }),
+  });
+}
+
+export async function updateEnvironmentCredentialMapApi(
+  apiKey: string,
+  environmentId: string,
+  credentialMap: Record<string, string>,
+): Promise<EnvironmentRecord> {
+  return apiFetch(`/api/v1/environments/${environmentId}/credential-map`, {
+    method: "PATCH",
+    apiKey,
+    body: JSON.stringify({ credential_map: credentialMap }),
+  });
+}
+
+export async function getWorkflowVersionCredentialBindingsApi(
+  apiKey: string,
+  workflowId: string,
+  versionNumber: number,
+): Promise<{ credential_bindings: WorkflowCredentialBinding[] }> {
+  return apiFetch(
+    `/api/v1/workflows/${workflowId}/versions/${versionNumber}/credential-bindings`,
+    { apiKey },
+  );
+}
+
+export async function promoteWorkflowApi(
+  apiKey: string,
+  workflowId: string,
+  payload: { source_version_number: number; target_environment_id: string; changelog: string },
+): Promise<{ promoted_version_id: string; version_number: number; target_environment: string }> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/promote`, {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listSchedulesApi(
+  apiKey: string,
+  workflowId: string,
+): Promise<ScheduleRecord[]> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/schedules`, { apiKey });
+}
+
+export async function createScheduleApi(
+  apiKey: string,
+  workflowId: string,
+  payload: { cron: string; timezone: string; misfire_policy: "skip" | "latest" },
+): Promise<ScheduleRecord> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/schedules`, {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateScheduleApi(
+  apiKey: string,
+  workflowId: string,
+  scheduleId: string,
+  payload: Partial<Pick<ScheduleRecord, "cron" | "timezone" | "misfire_policy" | "enabled">>,
+): Promise<ScheduleRecord> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/schedules/${scheduleId}`, {
+    method: "PATCH",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteScheduleApi(
+  apiKey: string,
+  workflowId: string,
+  scheduleId: string,
+): Promise<void> {
+  return apiFetch(`/api/v1/workflows/${workflowId}/schedules/${scheduleId}`, {
+    method: "DELETE",
+    apiKey,
+  });
+}
+
+export async function previewScheduleApi(
+  apiKey: string,
+  payload: { cron: string; timezone: string; misfire_policy: "skip" | "latest" },
+): Promise<{ next_run_at: string | null }> {
+  return apiFetch("/api/v1/schedules/preview", {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listAlertRulesApi(apiKey: string): Promise<OperationalAlertRule[]> {
+  return apiFetch("/api/v1/alerts/rules", { apiKey });
+}
+
+export async function createAlertRuleApi(
+  apiKey: string,
+  payload: {
+    name: string;
+    workflow_id: string | null;
+    alert_type: OperationalAlertRule["alert_type"];
+    threshold?: number;
+    metric?: string;
+    window_minutes: number;
+  },
+): Promise<OperationalAlertRule> {
+  return apiFetch("/api/v1/alerts/rules", {
+    method: "POST",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAlertRuleApi(
+  apiKey: string,
+  ruleId: string,
+  payload: { enabled?: boolean; name?: string },
+): Promise<OperationalAlertRule> {
+  return apiFetch(`/api/v1/alerts/rules/${ruleId}`, {
+    method: "PATCH",
+    apiKey,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAlertRuleApi(apiKey: string, ruleId: string): Promise<void> {
+  return apiFetch(`/api/v1/alerts/rules/${ruleId}`, { method: "DELETE", apiKey });
+}
+
+export async function listOperationalAlertsApi(apiKey: string): Promise<OperationalAlert[]> {
+  return apiFetch("/api/v1/alerts?limit=100", { apiKey });
+}
+
+export async function markOperationalAlertReadApi(apiKey: string, alertId: string): Promise<void> {
+  return apiFetch(`/api/v1/alerts/${alertId}/read`, { method: "POST", apiKey });
 }
 
 export async function fetchNodeCatalog(): Promise<NodeCatalogEntry[]> {

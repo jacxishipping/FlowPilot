@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for all 23 FlowPilot PostgreSQL tables."""
+"""SQLAlchemy 2.0 ORM models for FlowPilot's tenant-scoped PostgreSQL tables."""
 
 from __future__ import annotations
 
@@ -208,6 +208,112 @@ class WorkflowTriggerModel(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
     )
+
+
+class WorkflowEvalSuiteModel(Base):
+    __tablename__ = "workflow_eval_suites"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "workflow_id", "name", name="uq_eval_suite_name"),
+        Index("ix_eval_suites_org_workflow", "organization_id", "workflow_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    workflow_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    cases_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now
+    )
+
+
+class WorkflowEvalSuiteRunModel(Base):
+    __tablename__ = "workflow_eval_suite_runs"
+    __table_args__ = (
+        Index("ix_eval_suite_runs_org_suite", "organization_id", "suite_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    suite_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflow_eval_suites.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    workflow_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=False
+    )
+    workflow_version_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflow_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
+class OperationalAlertRuleModel(Base):
+    __tablename__ = "operational_alert_rules"
+    __table_args__ = (
+        Index("ix_operational_alert_rules_org", "organization_id", "enabled"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    workflow_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    alert_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    metric: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    window_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_triggered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
+class OperationalAlertModel(Base):
+    __tablename__ = "operational_alerts"
+    __table_args__ = (
+        Index("ix_operational_alerts_org_created", "organization_id", "created_at"),
+        Index("ix_operational_alerts_org_read", "organization_id", "read_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    rule_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("operational_alert_rules.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    workflow_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("workflows.id", ondelete="SET NULL"), nullable=True
+    )
+    run_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, default="warning")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # --- 3. Durable Execution State, Events, and Approvals ---
@@ -721,6 +827,10 @@ TENANT_SCOPED_TABLES: tuple[str, ...] = (
     "workflows",
     "workflow_versions",
     "workflow_triggers",
+    "workflow_eval_suites",
+    "workflow_eval_suite_runs",
+    "operational_alert_rules",
+    "operational_alerts",
     "workflow_runs",
     "node_executions",
     "execution_events",

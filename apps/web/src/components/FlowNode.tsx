@@ -35,6 +35,13 @@ export function FlowNode({ data, selected }: NodeProps<FlowCanvasNode>) {
   const { nodeDef, catalog, executionStatus, durationMs, hasValidationError, diffBadge, isPinned } =
     data;
   const category = catalog?.metadata.category ?? "core";
+  const hasNodeDetails =
+    hasValidationError ||
+    nodeDef.policy.require_approval ||
+    Object.keys(nodeDef.credentials).length > 0 ||
+    isPinned ||
+    Boolean(diffBadge) ||
+    typeof durationMs === "number";
   const accent = CATEGORY_COLORS[category] ?? "#6366f1";
   const isTrigger = catalog?.metadata.kind === "trigger";
   const branches = catalog?.metadata.output_branches ?? [];
@@ -76,61 +83,49 @@ export function FlowNode({ data, selected }: NodeProps<FlowCanvasNode>) {
             >
               {nodeDef.name || catalog?.metadata.name || nodeDef.id}
             </div>
-            <div
-              style={{
-                fontSize: 10.5,
-                color: "var(--text-muted)",
-                fontFamily: "var(--font-mono), monospace",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {nodeDef.id} · {nodeDef.type}
-            </div>
+            <div className="fp-node-kind">{category}</div>
           </div>
         </div>
         {executionStatus && (
-          <span className={statusBadgeClass(executionStatus)}>{executionStatus}</span>
+          <span
+            className={statusBadgeClass(executionStatus)}
+            aria-label={`Run status: ${executionStatus}`}
+          >
+            {executionStatus.toLowerCase().replaceAll("_", " ")}
+          </span>
         )}
       </div>
 
-      <div className="fp-node-body">
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
-          <span className="pill">{category}</span>
-          {nodeDef.policy.require_approval && <span className="pill pill-warning">approval</span>}
-          {Object.keys(nodeDef.credentials).length > 0 && (
-            <span className="pill pill-info">vault</span>
-          )}
-          {hasValidationError && <span className="pill pill-danger">invalid</span>}
-          {isPinned && <span className="pill pill-info">pinned</span>}
-          {diffBadge && (
-            <span
-              className={
-                diffBadge === "added"
-                  ? "pill pill-success"
-                  : diffBadge === "modified"
-                    ? "pill pill-warning"
-                    : "pill pill-danger"
-              }
-            >
-              {diffBadge}
-            </span>
-          )}
-          {typeof durationMs === "number" && (
-            <span
-              style={{
-                marginLeft: "auto",
-                fontSize: 10.5,
-                color: "var(--text-muted)",
-                fontFamily: "var(--font-mono), monospace",
-              }}
-            >
-              {durationMs}ms
-            </span>
-          )}
+      {hasNodeDetails && (
+        <div className="fp-node-body">
+          <div className="fp-node-details">
+            {nodeDef.policy.require_approval && (
+              <span className="pill pill-warning">approval</span>
+            )}
+            {Object.keys(nodeDef.credentials).length > 0 && (
+              <span className="pill pill-info">credentials</span>
+            )}
+            {hasValidationError && <span className="pill pill-danger">needs review</span>}
+            {isPinned && <span className="pill pill-info">pinned</span>}
+            {diffBadge && (
+              <span
+                className={
+                  diffBadge === "added"
+                    ? "pill pill-success"
+                    : diffBadge === "modified"
+                      ? "pill pill-warning"
+                      : "pill pill-danger"
+                }
+              >
+                {diffBadge}
+              </span>
+            )}
+            {typeof durationMs === "number" && (
+              <span className="fp-node-duration">{durationMs} ms</span>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {branches.length > 0 ? (
         <>

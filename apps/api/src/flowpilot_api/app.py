@@ -39,6 +39,7 @@ from flowpilot_api.execution_runtime import (
 )
 from flowpilot_api.extras_routes import extras_router
 from flowpilot_api.final_routes import final_router
+from flowpilot_api.operations_routes import operations_router
 from flowpilot_api.parity_routes import parity_router
 from flowpilot_api.platform_routes import platform_router
 from flowpilot_api.routes import router as v1_router
@@ -101,6 +102,8 @@ def create_app(
         namespace=cfg.temporal_namespace,
         client=temporal_client,
     )
+    if cfg.execution_mode == "temporal":
+        workflow_engine.set_service("node_activity_dispatcher", temporal_dispatch)
     priv_key, pub_key = generate_signing_keypair()
     marketplace_pipeline = MarketplaceSubmissionPipeline(
         trust_policy=PackageTrustPolicy(trusted_public_keys=[pub_key]),
@@ -230,6 +233,7 @@ def create_app(
     app.include_router(parity_router)
     app.include_router(advanced_router)
     app.include_router(enterprise_router)
+    app.include_router(operations_router)
     app.include_router(platform_router)
     app.include_router(v1_router)
     app.include_router(extras_router)

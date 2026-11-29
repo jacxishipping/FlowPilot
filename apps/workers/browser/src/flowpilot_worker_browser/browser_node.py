@@ -37,6 +37,7 @@ class BrowserDriver(Protocol):
         selectors: dict[str, str],
         wait_for_selector: str | None,
         timeout_ms: int,
+        allowed_domains: list[str],
     ) -> BrowserExtractResult: ...
 
 
@@ -53,6 +54,7 @@ class PlaywrightBrowserDriver:
         selectors: dict[str, str],
         wait_for_selector: str | None,
         timeout_ms: int,
+        allowed_domains: list[str],
     ) -> BrowserExtractResult:
         try:
             from playwright.async_api import async_playwright
@@ -71,7 +73,7 @@ class PlaywrightBrowserDriver:
                     try:
                         validate_outbound_url(
                             route.request.url,
-                            allowed_domains=self._allowed_domains,
+                            allowed_domains=allowed_domains or list(self._allowed_domains),
                             allow_private_networks=False,
                         )
                     except Exception:
@@ -149,6 +151,7 @@ class BrowserAutomationNode(BaseNode[BrowserNavigateExtractConfig, Any]):
             selectors=config.selectors,
             wait_for_selector=config.wait_for_selector,
             timeout_ms=config.timeout_ms,
+            allowed_domains=config.allowed_domains,
         )
         ctx.record_usage("browser_time_ms", float(res.elapsed_ms), unit="ms")
         ctx.log("INFO", f"Browser extracted {len(res.extracted)} field(s) from {res.url}")

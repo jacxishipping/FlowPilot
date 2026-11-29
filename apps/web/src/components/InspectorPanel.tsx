@@ -977,6 +977,29 @@ function NodeConfigEditor({
 
       <div className="section-title">Execution Policy & Safety</div>
       <div className="field-group">
+        <label className="field-label">Worker pool</label>
+        <select
+          className="select"
+          value={node.policy.worker_pool ?? ""}
+          onChange={(event) =>
+            onUpdate((n) => ({
+              ...n,
+              policy: { ...n.policy, worker_pool: event.target.value || null },
+            }))
+          }
+        >
+          <option value="">Automatic ({catalogEntry?.metadata.worker_pool ?? "workflow"})</option>
+          <option value="workflow">Workflow</option>
+          <option value="integrations">Integrations</option>
+          <option value="agents">Agents</option>
+          <option value="browser">Browser</option>
+          <option value="code">Code</option>
+        </select>
+        <div style={{ marginTop: 4, color: "var(--text-muted)", fontSize: 10 }}>
+          Routes this node to a separate Temporal worker queue when durable execution is enabled.
+        </div>
+      </div>
+      <div className="field-group">
         <label className="field-label">Timeout (ms)</label>
         <input
           className="input"

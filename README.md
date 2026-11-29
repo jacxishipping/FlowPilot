@@ -9,10 +9,10 @@ Multi-tenant workflow automation and autonomous AI agent platform built around *
 | **Core Contracts & Engine** | `packages/workflow-schema`, `packages/expression-engine`, `packages/node-sdk`, `packages/workflow-validator`, `packages/execution-engine`, `nodes/core`, `nodes/connectors` | Canonical JSON graph schema, restricted deterministic expression evaluator, typed Python Node SDK with SSRF-safe HTTP client & Ed25519 package signing, pre-publish DAG/policy validator, durable graph execution engine with Time-Travel Replay, Workflow Evals, reusable Sub-Workflows, synchronous Webhook Responses, and **25 first-party nodes** (14 core + Email, Slack, SQL, GitHub, Linear, Notion, Google Sheets, Stripe, HubSpot, Python Sandbox, Browser) |
 | **Agent Runtime & MCP Bridge** | `packages/agent-runtime`, `packages/policy-engine`, `packages/observability` | Bounded AI agents with OpenAI/Anthropic/Gemini providers, `AgentToolGateway`, outbound & inbound JSON-RPC 2.0 **MCP Bridge**, pre-LLM PII scrubbing, prompt-injection detection, JSON output schema enforcement, `pgvector` semantic memory, RBAC, and OpenTelemetry/Prometheus telemetry |
 | **Credential Manager** | `packages/credential-manager` | Tenant-bound AES-256-GCM envelope encryption (per-record DEK + pluggable AWS/GCP/Vault/Local KMS KEK + Tenant CMK + key rotation) |
-| **FastAPI Backend & Migrations** | `apps/api`, `migrations/` | 63 OpenAPI `/api/v1` REST + SSE + MCP endpoints, SQLAlchemy 2.0 schema (23 core tables), PostgreSQL `FORCE ROW LEVEL SECURITY` + `pgvector` Alembic migration, environment promotion (`dev` → `staging` → `prod`), version diff & rollback, Approvals Inbox + signed Slack/email one-click action links, curated Templates Gallery, SSO (OIDC/SAML), SCIM 2.0, and SIEM audit export (NDJSON/CEF) |
+| **FastAPI Backend & Migrations** | `apps/api`, `migrations/` | Tenant-scoped SQLAlchemy schema with PostgreSQL `FORCE ROW LEVEL SECURITY` + `pgvector`, project-scoped environment promotion, saved workflow evaluation suites and version history, timezone-aware schedules with misfire controls, durable in-app alerts for failures, latency, and usage, version diff & rollback, approvals, templates, SSO (OIDC/SAML), SCIM 2.0, and SIEM audit export |
 | **Flow-as-Code CLI** | `apps/cli` | `flowpilot` GitOps CLI (`validate`, `test`, `diff`, `pull`, `publish`) for versioning canonical workflow JSON in Git |
-| **Temporal Workers & Scheduler** | `apps/workers/workflow`, `apps/workers/code`, `apps/workers/browser`, `apps/scheduler` | Optional Temporal workflow lifecycle with persisted run state, approval and cancellation signals, shared S3-compatible payload storage, and local execution mode |
-| **Visual Studio** | `apps/web` | Next.js 15 + React 19 + TypeScript strict + React Flow (`@xyflow/react`) visual canvas with Live Data Pinning, clickable Expression Autocomplete + live preview, Time-Travel "Fork & Replay from Node", Visual Version Diff & One-Click Rollback, Approvals Inbox, Curated Templates Gallery, SSE execution log, encrypted vault, and AI draft generator |
+| **Temporal Workers & Scheduler** | `apps/workers/workflow`, `apps/workers/code`, `apps/workers/browser`, `apps/scheduler` | Optional Temporal lifecycle, persisted run state, approval and cancellation signals, shared S3-compatible payloads, per-node worker-pool dispatch, isolated code/browser workers, timezone-aware cron scheduler, and local execution mode |
+| **Visual Studio** | `apps/web` | Next.js 15 + React 19 + TypeScript strict + React Flow (`@xyflow/react`) visual canvas with per-node worker routing, saved evaluation suites and version comparisons, environment promotion, schedule management, operational alerts, Live Data Pinning, expression preview, version diff & rollback, approvals, SSE execution log, encrypted vault, and AI draft generation |
 | **Infrastructure & CI** | `infrastructure/compose`, `infrastructure/docker`, `infrastructure/k8s`, `infrastructure/terraform`, `.github/workflows/ci.yml` | Docker Compose dev stack, Kubernetes manifests, Prometheus alerts, Terraform AWS baseline, plus GitHub Actions CI with real PostgreSQL `FORCE ROW LEVEL SECURITY` + `pgvector` integration tests and live Playwright E2E |
 
 ## Local Development
@@ -63,8 +63,17 @@ docker compose -f infrastructure/compose/docker-compose.yml up --build
 See [docs/architecture-spec.md](docs/architecture-spec.md) for the technical blueprint.
 
 To enable Temporal orchestration in Docker Compose, set `FLOWPILOT_EXECUTION_MODE=temporal` in
-`.env`. Temporal mode requires `FLOWPILOT_USE_S3_ARTIFACTS=true` and the same S3-compatible bucket
-credentials for the API and workflow worker; Compose configures shared MinIO storage by default.
-The workflow worker currently executes each graph inside one engine-backed Temporal activity on the
-workflow queue. The separate code, browser, and integration queues are available for their worker
-activities but graph nodes are not yet dispatched individually to those pools.
+`.env`. Temporal mode requires `FLOWPILOT_USE_S3_ARTIFACTS=true` and shared S3-compatible bucket
+credentials for the API and workers; Compose configures MinIO by default. The Studio inspector's
+**Worker pool** setting routes individual nodes to workflow, integrations, agents, browser, or code
+queues. Nodes use their registry-assigned pool when **Automatic** is selected. Enable Python and
+browser nodes in the API catalog with `FLOWPILOT_ENABLE_PYTHON_NODES=true` and
+`FLOWPILOT_ENABLE_BROWSER_NODES=true`; their worker services are included in Compose.
+
+The Studio **Tests, Releases & Operations** panel manages saved test suites, runs them against
+specific immutable versions, and keeps pass-rate history for version comparisons. Suite cases execute
+the workflow's configured nodes, so use workflows with safe test inputs and side effects. The same
+panel creates project environments and promotes versions, previews timezone-aware cron schedules,
+sets missed-run behavior (`skip` or `latest`), and manages failure, slow-run, and usage-threshold
+alerts in the in-app inbox. Compose starts a dedicated scheduler service; in local execution mode it
+runs through the API engine, and in Temporal mode it starts durable workflow runs.
